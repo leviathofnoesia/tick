@@ -1,0 +1,64 @@
+/// The star: a tick, which drinks commits and turns into the other kind of tick.
+namespace film
+
+@derive(Copy)
+pub struct Bug {
+    x: f64,
+    y: f64,
+    size: f64 = 1.0,
+    /// How much it has drunk. 1 is hungry.
+    fat: f64 = 1.0,
+    /// 0 is tucked in, 1 is standing.
+    legs: f64 = 1.0,
+    walk: f64 = 0.0,
+    eyes: f64 = 1.0,
+    glance: f64 = 0.0,
+    /// 0 is a bug, 1 is a check mark.
+    mark: f64 = 0.0,
+}
+
+pub fn mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+/// A limb in the bug's own space, moved to where the bug stands.
+priv fn Bug.part(b: Bug, ax: f64, ay: f64, ar: f64, bx: f64, by: f64, br: f64, z: f64, melt: f64, skin: Skin) -> Blob {
+    let s = b.size
+    limb(b.x + ax * s, b.y + ay * s, ar * s, b.x + bx * s, b.y + by * s, br * s, z * s, melt * s, skin)
+}
+
+pub fn Bug.pose(b: Bug, mut out: Vec<Blob>) {
+    let m = b.mark
+    let r = 0.27 * b.fat
+    out.push(b.part(mix(0.0, -0.44, m), 0.0, mix(r, 0.125, m), mix(0.0, -0.12, m), mix(0.0, -0.31, m), mix(r, 0.125, m), 0.0, 0.1, .Flesh))
+    out.push(b.part(mix(0.0, -0.12, m), mix(0.05, -0.31, m), mix(r * 0.96, 0.125, m), mix(0.0, 0.50, m), mix(0.05, 0.42, m), mix(r * 0.96, 0.125, m), 0.0, 0.1, .Flesh))
+    let out_by = b.legs * (1.0 - m)
+    if out_by > 0.02 {
+        for side in [-1.0f64, 1.0] {
+            for i in 0..4u64 {
+                let n = i.to_f64()
+                let step = std.f64.sin(b.walk + n * 1.6 + side * 0.8)
+                let lift = if b.walk == 0.0 { 0.0 } else { std.f64.max(step, 0.0) * 0.07 }
+                let sway = if b.walk == 0.0 { 0.0 } else { std.f64.cos(b.walk + n * 1.6 + side * 0.8) * 0.045 }
+                let hx = side * r * (0.70 + 0.06 * n)
+                let hy = 0.10 - 0.09 * n
+                let kx = side * mix(r * 0.8, r + 0.24 - 0.035 * n, out_by) + sway
+                let ky = mix(hy, 0.27 - 0.14 * n + lift, out_by)
+                let fx = side * mix(r * 0.8, r + 0.36 - 0.075 * n, out_by) + sway * 2.0
+                let fy = mix(hy, -0.27 - 0.03 * n + lift, out_by)
+                let z = 0.10 - 0.05 * n
+                out.push(b.part(hx, hy, 0.034, kx, ky, 0.027, z, 0.03, .Leg))
+                out.push(b.part(kx, ky, 0.027, fx, fy, 0.014, z, 0.02, .Leg))
+            }
+        }
+    }
+    let open = b.eyes * (1.0 - std.f64.clamp(m * 2.5, 0.0, 1.0))
+    if open > 0.05 {
+        for side in [-1.0f64, 1.0] {
+            let ex = side * 0.105
+            let front = (std.f64.max(r * r - 0.02, 0.0)).sqrt()
+            out.push(b.part(ex, 0.09, 0.068 * open, ex, 0.09, 0.068 * open, front, 0.004, .Eye))
+            let px = ex + b.glance * 0.024
+            out.push(b.part(px, 0.09, 0.034 * open, px, 0.09, 0.034 * open, front + 0.05, 0.004, .Pupil))
+            out.push(b.part(side * 0.035, -0.05, 0.020 * open, side * 0.022, -0.13, 0.012 * open, front + 0.03, 0.02, .Leg))
+        }
+    }
+}

@@ -7,3 +7,6 @@
 *.o
 *.obj
 /tick
+
+/film/film.mp4
+/film/film.wav

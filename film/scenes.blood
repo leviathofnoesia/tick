@@ -1,0 +1,338 @@
+/// The film, scene by scene. Everything is timed in beats, and the sound uses the same beats.
+namespace film
+
+pub const FPS: u64 = 60
+/// 96 heartbeats a minute.
+pub const BEAT: f64 = 0.625
+pub const BEATS: f64 = 41.0
+
+/// Median seconds for each check, measured on 2026-12-24. The README says how.
+const WEBSITE: u64 = 30
+const RUST_APP: u64 = 64
+const FULL_STACK: u64 = 210
+const LINES: str = "156"
+
+const FLOOR: f64 = -0.62
+
+/// How far a move that starts at beat `from` and lasts `long` beats has got, fast first.
+priv fn since(b: f64, from: f64, long: f64) -> f64 {
+    let t = std.f64.clamp((b - from) / long, 0.0, 1.0)
+    1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+}
+
+/// Like `since`, but it springs past the end and settles.
+priv fn spring(b: f64, from: f64) -> f64 {
+    let t = std.f64.max(b - from, 0.0) * BEAT
+    1.0 - std.f64.exp(-9.0 * t) * std.f64.cos(t * 21.0)
+}
+
+/// A thump on every beat that fades before the next.
+priv fn pulse(b: f64) -> f64 { std.f64.exp(-6.0 * b.fract()) }
+
+/// One centered line. Words arrive one after another. A `*` in front puts a word on a red strip.
+priv fn say(f: Font, mut l: Layer, b: f64, from: f64, to: f64, y: f64, size: f64, text: str) {
+    if b < from || b >= to { return }
+    let words = text.split(" ")
+    let step = f.advance(size)
+    let letters: u64 = words.len() - 1
+    for w in words { letters += if w.starts_with("*") { w.len() - 1 } else { w.len() } }
+    let x = W.to_f64() / 2.0 - step * letters.to_f64() / 2.0
+    let gone = ramp(to - 0.14, to, b)
+    for i in 0..words.len() {
+        let word = words[i].clone()
+        let on = since(b, from + i.to_f64() * 0.13, 0.45)
+        let marked = word.starts_with("*")
+        if marked { word = word[1..word.len()].clone() }
+        let wide = step * word.len().to_f64()
+        let rise = (1.0 - on) * size * 0.4
+        if marked {
+            let grow = since(b, from + i.to_f64() * 0.13 + 0.1, 0.5) * (1.0 - gone)
+            strip(mut l, x - step * 0.22, y - size * 0.92, (wide + step * 0.44) * grow, size * 1.22, RED, (b * 3.0).to_u64() * 100 + i)
+            f.draw(mut l, word, x, y, size, INK, grow, .Left)
+        } else {
+            f.draw(mut l, word, x, y + rise, size, WHITE, on * (1.0 - gone), .Left)
+        }
+        x += wide + step
+    }
+}
+
+/// One frame of the film.
+pub fn frame(f: Font, n: u64) -> Layer {
+    let b = n.to_f64() / FPS.to_f64() / BEAT
+    let c = Cells.new()
+    let blobs: Vec<Blob> = []
+    let l = Layer.new()
+    if b < 5.0 { drain(b, mut c, mut blobs) }
+    else if b < 9.0 { hatch(b, mut c, mut blobs) }
+    else if b < 12.0 { name(b, mut blobs) }
+    else if b < 21.0 { feed(b, mut c, mut blobs) }
+    else if b < 24.0 { refuse(b, mut c, mut blobs) }
+    else if b < 27.5 { kill(b, mut c, mut blobs) }
+    else if b < 32.0 { race(b, mut c) }
+    else if b < 34.0 { count(b, mut c, mut blobs) }
+    else { sign(b, mut c, mut blobs) }
+    c.flesh(blobs)
+    c.print(mut l)
+    words(f, mut l, b)
+    move l
+}
+
+/// A tube of rented minutes runs dry.
+priv fn drain(b: f64, mut c: Cells, mut blobs: Vec<Blob>) {
+    let left = 0.84 * (1.0 - ramp(0.0, 3.7, b)) + 0.10 * (1.0 - ramp(3.4, 4.0, b))
+    c.vial(0.0, -0.30, 0.20, 0.68, left, 0.10 * std.f64.sin(b * 5.0))
+    for i in 0..9u64 {
+        let born = -0.3 + i.to_f64() * 0.5
+        let t = (b - born) * BEAT
+        if t < 0.0 || born > 3.8 { continue }
+        let hang = std.f64.min(t / 0.18, 1.0)
+        let fall = std.f64.max(t - 0.18, 0.0)
+        let y = -0.50 - 0.06 * hang - 3.4 * fall * fall
+        let r = 0.045 * hang
+        blobs.push(limb(0.0, y, r, 0.0, y + 0.05 + fall * 0.35, r * 0.25, 0.1, 0.06, .Flesh))
+    }
+}
+
+/// The last drop lands and turns out to be alive.
+priv fn hatch(b: f64, mut c: Cells, mut blobs: Vec<Blob>) {
+    let land = 5.5
+    if b < land {
+        let t = (b - 5.0) / (land - 5.0)
+        let y = 1.15 - (1.15 - FLOOR - 0.2) * t * t
+        blobs.push(limb(0.0, y, 0.20, 0.0, y + 0.42, 0.03, 0.0, 0.1, .Flesh))
+        return
+    }
+    let t = (b - land) * BEAT
+    for i in 0..3u64 {
+        let r = 0.2 + t * (1.5 - 0.35 * i.to_f64())
+        c.ring(0.0, FLOOR - 0.02, r, 0.03, 0.9 * std.f64.exp(-t * (2.2 + i.to_f64())) - 0.12)
+    }
+    for i in 0..14u64 {
+        let a = std.f64.PI * (0.12 + 0.76 * rand(i + 7))
+        let v = 1.3 + 1.3 * rand(i + 50)
+        let y = FLOOR + 0.05 + std.f64.sin(a) * v * t - 2.9 * t * t
+        if y > FLOOR { blobs.push(ball(std.f64.cos(a) * v * t, y, 0.0, 0.02 + 0.03 * rand(i + 90), 0.05, .Flesh)) }
+    }
+    let squash = std.f64.exp(-6.5 * t) * std.f64.cos(t * 17.0)
+    let stand = spring(b, 6.6)
+    let tall = 0.27 * (1.0 - 0.45 * squash)
+    let y = FLOOR + mix(tall, 0.38, stand)
+    let blink = if b > 7.7 && b < 7.86 { 0.1 } else { 1.0 }
+    Bug { x: 0.0, y, fat: 1.0, legs: stand, eyes: ramp(6.9, 7.1, b) * blink, glance: 1.0 - 2.0 * ramp(7.2, 7.35, b) + ramp(8.0, 8.1, b), size: 1.0 }.pose(mut blobs)
+    // The splash stays flat until the body pulls itself together.
+    let flat = (1.0 - ramp(land, 6.6, b)) * (0.3 + 0.25 * squash)
+    if flat > 0.02 { blobs.push(limb(-flat, FLOOR + 0.04, 0.06, flat, FLOOR + 0.04, 0.06, 0.0, 0.2, .Flesh)) }
+}
+
+/// It walks over to stand beside its name.
+priv fn name(b: f64, mut blobs: Vec<Blob>) {
+    let go = ramp(9.0, 10.2, b)
+    let hop = std.f64.max(std.f64.sin(std.f64.clamp((b - 11.0) * 2.0, 0.0, 1.0) * std.f64.PI), 0.0)
+    Bug { x: mix(0.0, -1.0, go), y: mix(FLOOR + 0.38, -0.02, go) + hop * 0.16, size: mix(1.0, 1.08, go),
+        walk: if go < 1.0 { b * 14.0 } else { 0.0 }, glance: if b > 10.4 { 1.0 } else { -1.0 } }.pose(mut blobs)
+}
+
+/// It drinks a commit, swells with every check, and becomes a green tick.
+priv fn feed(b: f64, mut c: Cells, mut blobs: Vec<Blob>) {
+    let fat = 1.0
+    for i in 0..4u64 { fat += 0.11 * spring(b, 14.0 + i.to_f64()) * (if b > 14.0 + i.to_f64() { 1.0 } else { 0.0 }) }
+    fat += 0.05 * pulse(b)
+    let m = std.f64.clamp(spring(b, 19.0), 0.0, 1.12) * (if b > 19.0 { 1.0 } else { 0.0 })
+    let center = since(b, 19.0, 1.2)
+    let x = mix(-0.95, -0.02, center)
+    let y = mix(-0.05, 0.02, center)
+    for i in 0..4u64 {
+        let to = 14.0 + i.to_f64()
+        let t = (b - to + 0.8) / 0.8
+        if t < 0.0 || t > 1.0 { continue }
+        let px = mix(-0.2, x + 0.1, t * t)
+        let py = y - 0.02 + 0.32 * std.f64.sin(t * std.f64.PI)
+        blobs.push(limb(px, py, 0.055, px + 0.10 * t + 0.02, py + 0.04, 0.014, 0.35, 0.16, .Flesh))
+    }
+    Bug { x, y, size: mix(1.0, 1.35, center), fat, mark: m, legs: 1.0 - since(b, 19.0, 0.3), glance: if b < 18.0 { 1.0 } else { 0.0 },
+        eyes: if b > 17.9 && b < 18.05 { 0.1 } else { 1.0 } }.pose(mut blobs)
+    if b > 18.6 { c.dye(x, y, (b - 18.6) * 1.7, .Leaf) }
+}
+
+/// A bad commit clots before it can get out.
+priv fn refuse(b: f64, mut c: Cells, mut blobs: Vec<Blob>) {
+    let hit = 22.0
+    let t = std.f64.max(b - hit, 0.0) * BEAT
+    if b < hit {
+        let k = (b - 21.0)
+        let x = mix(-1.5, 0.42, k * k)
+        blobs.push(limb(x, -0.12, 0.24, x - 0.34 * k - 0.05, -0.12, 0.06, 0.0, 0.1, .Flesh))
+    } else {
+        for i in 0..26u64 {
+            let col = (i % 5).to_f64()
+            let row = (i / 5).to_f64()
+            let vx = -0.3 - 1.4 * rand(i + 300)
+            let vy = (rand(i + 330) - 0.35) * 1.8
+            let r = 0.075 + 0.035 * rand(i + 360)
+            let floor = -0.88 + r + 0.05 * rand(i + 390)
+            let y = std.f64.max(-0.32 + row * 0.09 + vy * t - 2.6 * t * t, floor)
+            blobs.push(ball(0.22 + col * 0.09 + vx * std.f64.min(t, 0.55), y, 0.1 * rand(i + 400), r, 0.02 + 0.08 * std.f64.exp(-8.0 * t), .Flesh))
+        }
+        c.dye(0.65, -0.12, (b - hit) * 4.0, .Bone)
+    }
+    let ring = std.f64.exp(-5.0 * t) * (if b > hit { 1.0 } else { 0.0 })
+    c.paint(0.70, -0.62, 0.76, 0.38) { _x, y => 0.22 + ring * 0.7 * std.f64.max(1.0 - (y + 0.12).abs() * 1.6, 0.0) }
+}
+
+/// A stuck check and everything it started, stopped together.
+priv fn kill(b: f64, mut c: Cells, mut blobs: Vec<Blob>) {
+    let stop = 25.5
+    let shake = if b > 24.7 && b < stop { (b - 24.7) * 0.014 * std.f64.sin(b * 90.0) } else { 0.0 }
+    for i in 0..13u64 {
+        let ring: u64 = if i == 0 { 0 } else if i < 5 { 1 } else { 2 }
+        let born = 24.0 + ring.to_f64() * 0.2 + 0.03 * i.to_f64()
+        let pop = stop + 0.04 * i.to_f64()
+        let (x, y) = seat(i, b)
+        let grow = if b < born { 0.0 } else { std.f64.max(spring(b, born), 0.0) }
+        let r = (if ring == 0 { 0.19 } else if ring == 1 { 0.105 } else { 0.062 }) * grow * (1.0 + 0.06 * pulse(b))
+        if b < pop {
+            if r > 0.004 { blobs.push(ball(x + shake, y, 0.0, r, 0.09, .Flesh)) }
+            if ring > 0 && grow > 0.05 {
+                let from: u64 = if ring == 1 { 0 } else { (i - 5) / 2 + 1 }
+                let (px, py) = seat(from, b)
+                blobs.push(limb(px + shake, py, 0.022, mix(px, x, std.f64.min(grow, 1.0)) + shake, mix(py, y, std.f64.min(grow, 1.0)), 0.016, 0.0, 0.07, .Leg))
+            }
+        } else {
+            let t = (b - pop) * BEAT
+            for j in 0..5u64 {
+                let a = rand(i * 9 + j) * std.f64.TAU
+                let v = 0.5 + rand(i * 9 + j + 200)
+                let s = 0.045 * (0.4 + 0.6 * std.f64.exp(-3.0 * t)) * (1.4 - 0.3 * ring.to_f64())
+                let py = std.f64.max(y + std.f64.sin(a) * v * t - 2.2 * t * t, -0.9 + s)
+                if s > 0.008 { blobs.push(ball(x + std.f64.cos(a) * v * std.f64.min(t, 0.7), py, 0.0, s, 0.03, .Flesh)) }
+            }
+        }
+    }
+    if b > stop { c.dye(0.0, -0.12, (b - stop) * 3.0, .Bone) }
+}
+
+/// Where process `i` floats: one in the middle, four around it, two more on each of those.
+priv fn seat(i: u64, b: f64) -> (f64, f64) {
+    let bob = 0.015 * std.f64.sin(b * 2.0 + i.to_f64() * 1.7)
+    if i == 0 { return (0.0, -0.12 + bob) }
+    if i < 5 {
+        let side = if i % 2 == 1 { -1.0 } else { 1.0 }
+        let up = if i < 3 { 1.0 } else { -1.0 }
+        return (side * 0.52, -0.12 + up * 0.25 + bob)
+    }
+    let n = i - 5
+    let side = if (n / 2) % 2 == 0 { -1.0 } else { 1.0 }
+    let up = if n / 2 < 2 { 1.0 } else { -1.0 }
+    let spread = if n % 2 == 0 { 0.13 } else { -0.13 }
+    (side * (1.02 + spread * 0.7 * up), -0.12 + up * 0.25 + spread + bob)
+}
+
+/// Seconds on the clock during the vial race. All three fill at the same speed.
+priv fn clock(b: f64) -> f64 { FULL_STACK.to_f64() * std.f64.clamp((b - 28.0) / 3.0, 0.0, 1.0) }
+
+priv fn race(b: f64, mut c: Cells) {
+    let times = [WEBSITE, RUST_APP, FULL_STACK]
+    for i in 0..3u64 {
+        let end = times[i].to_f64()
+        let s = std.f64.min(clock(b), end)
+        let slosh = if clock(b) < end && b > 28.0 { 0.12 * std.f64.sin(b * 9.0 + i.to_f64()) } else { 0.0 }
+        c.vial(-0.95 + 0.95 * i.to_f64(), -0.48, 0.15, 0.82, 0.96 * s / FULL_STACK.to_f64(), slosh)
+        // A finished check turns green.
+        let done = 28.0 + 3.0 * end / FULL_STACK.to_f64()
+        if b > done { c.dye(-0.95 + 0.95 * i.to_f64(), -0.5, std.f64.min((b - done) * 2.6, 1.0), .Leaf) }
+    }
+}
+
+/// It strolls over the last two numbers. The second one is a ring of blood.
+priv fn count(b: f64, mut c: Cells, mut blobs: Vec<Blob>) {
+    if b < 33.0 {
+        Bug { x: mix(-1.1, 1.0, b - 32.0), y: 0.50, size: 0.62, walk: b * 18.0, glance: 1.0 }.pose(mut blobs)
+        return
+    }
+    let r = 1.0 + 0.10 * pulse(b)
+    for i in 0..20u64 {
+        let a = std.f64.TAU * i.to_f64() / 20.0
+        let e = std.f64.TAU * (i + 1).to_f64() / 20.0
+        blobs.push(limb(std.f64.cos(a) * 0.30 * r, 0.24 + std.f64.sin(a) * 0.42 * r, 0.10, std.f64.cos(e) * 0.30 * r, 0.24 + std.f64.sin(e) * 0.42 * r, 0.10, 0.0, 0.03, .Flesh))
+    }
+    for i in 0..3u64 {
+        let t = b - 33.0 - 0.22 * i.to_f64()
+        if t > 0.0 { blobs.push(limb(-0.16 + 0.17 * i.to_f64(), -0.22 - 1.6 * t * t, 0.035, -0.16 + 0.17 * i.to_f64(), -0.14 - 1.2 * t * t, 0.01, 0.0, 0.06, .Flesh)) }
+    }
+    c.ring(0.0, -0.80, 0.25 + (b - 33.0) * 0.9, 0.03, 0.5 - 0.4 * (b - 33.0))
+}
+
+/// The bug signs off and turns into the mark.
+priv fn sign(b: f64, mut c: Cells, mut blobs: Vec<Blob>) {
+    let go = ramp(34.0, 35.2, b)
+    let m = if b > 38.0 { std.f64.clamp(spring(b, 38.0), 0.0, 1.12) } else { 0.0 }
+    let calm = 1.0 - ramp(38.5, 39.0, b)
+    Bug { x: mix(-2.4, -0.98, go), y: 0.20, legs: 1.0 - since(b, 38.0, 0.3), size: 1.05, fat: 1.0 + 0.05 * pulse(b) * calm, walk: if go < 1.0 { b * 16.0 } else { 0.0 },
+        glance: if b < 36.0 { 1.0 } else { 0.0 }, eyes: if b > 36.9 && b < 37.05 { 0.1 } else { 1.0 }, mark: m }.pose(mut blobs)
+    if b > 37.8 { c.dye(-0.98, 0.20, std.f64.min((b - 37.8) * 1.8, 1.05), .Leaf) }
+}
+
+priv fn words(f: Font, mut l: Layer, b: f64) {
+    say(f, mut l, b, -1.0, 4.9, 210.0, 92.0, "CI minutes *run *out.")
+    say(f, mut l, b, 6.0, 8.95, 210.0, 92.0, "You already own a computer.")
+
+    if b >= 9.6 && b < 12.0 {
+        f.draw(mut l, "tick", 1300.0, 600.0 + (1.0 - since(b, 9.6, 0.6)) * 60.0, 310.0, WHITE, since(b, 9.6, 0.5) * (1.0 - ramp(11.86, 12.0, b)), .Center)
+        f.draw(mut l, "CI on your own machine", 1300.0, 720.0, 50.0, DIM, since(b, 10.2, 0.5) * (1.0 - ramp(11.86, 12.0, b)), .Center)
+    }
+
+    say(f, mut l, b, 13.0, 15.9, 180.0, 72.0, "A *clean *copy of your commit.")
+    say(f, mut l, b, 16.0, 18.4, 180.0, 72.0, "Your own check script.")
+    terminal(f, mut l, b)
+    say(f, mut l, b, 19.7, 20.95, 990.0, 84.0, "Passed. Pushed. Green.")
+
+    say(f, mut l, b, 21.1, 23.9, 200.0, 84.0, "If it fails, *nothing leaves.")
+    if b >= 21.0 && b < 24.0 { f.draw(mut l, "GitHub", 1400.0, 622.0, 52.0, DIM, since(b, 21.2, 0.5), .Left) }
+    say(f, mut l, b, 24.0, 25.5, 200.0, 84.0, "If it hangs, it *dies.")
+    say(f, mut l, b, 25.5, 27.5, 200.0, 84.0, "So does everything it started.")
+
+    if b >= 27.5 && b < 32.0 {
+        say(f, mut l, b, 27.5, 32.0, 160.0, 68.0, "Three real projects. Median time.")
+        let times = [WEBSITE, RUST_APP, FULL_STACK]
+        let names = ["website", "Rust app + server", "app + API + portal"]
+        for i in 0..3u64 {
+            let x = 960.0 + (i.to_f64() - 1.0) * 513.0
+            let s = std.f64.min(clock(b), times[i].to_f64()).to_u64()
+            let on = since(b, 27.7, 0.4) * (1.0 - ramp(31.86, 32.0, b))
+            f.draw(mut l, "$s s", x, 975.0, 72.0, if s == times[i] { GREEN } else { WHITE }, on, .Center)
+            f.draw(mut l, names[i], x, 1030.0, 32.0, DIM, on, .Center)
+        }
+    }
+    if b >= 32.0 && b < 33.0 {
+        f.draw(mut l, LINES, 960.0, 690.0, 300.0 + 20.0 * pulse(b), WHITE, 1.0, .Center)
+        f.draw(mut l, "lines of Blood. No server.", 960.0, 820.0, 52.0, DIM, 1.0, .Center)
+    }
+    if b >= 33.0 && b < 34.0 {
+        f.draw(mut l, "GitHub Actions minutes", 960.0, 860.0, 52.0, WHITE, 1.0, .Center)
+    }
+
+    if b >= 35.0 {
+        f.draw(mut l, "tick", 1300.0, 540.0 + (1.0 - since(b, 35.0, 0.6)) * 60.0, 310.0, WHITE, since(b, 35.0, 0.5), .Center)
+        f.draw(mut l, "github.com/leviathofnoesia/tick", 960.0, 820.0, 56.0, WHITE, since(b, 36.0, 0.5), .Center)
+        f.draw(mut l, "Built in Blood. So is this film.", 960.0, 900.0, 40.0, DIM, since(b, 37.0, 0.5), .Center)
+    }
+}
+
+/// What `tick` really prints, arriving on the beat.
+priv fn terminal(f: Font, mut l: Layer, b: f64) {
+    if b < 12.0 || b >= 19.0 { return }
+    let out = 1.0 - ramp(18.8, 19.0, b)
+    let typed = std.num.min(((b - 12.0) * 8.0).to_u64(), 4)
+    f.draw(mut l, ">", 900.0, 420.0, 46.0, RED, out, .Left)
+    f.draw(mut l, "tick"[0..typed], 956.0, 420.0, 46.0, WHITE, out, .Left)
+    f.draw(mut l, "tick: checking 4e1c0de on main", 900.0, 500.0, 46.0, DIM, since(b, 13.0, 0.3) * out, .Left)
+    let steps = ["  types", "  lint", "  tests", "  build"]
+    for i in 0..4u64 {
+        let at = 14.0 + i.to_f64()
+        f.draw(mut l, steps[i], 900.0, 566.0 + i.to_f64() * 58.0, 46.0, WHITE, since(b, at, 0.3) * out, .Left)
+        f.draw(mut l, "ok", 1180.0, 566.0 + i.to_f64() * 58.0, 46.0, RED, since(b, at + 0.1, 0.3) * out, .Left)
+    }
+    f.draw(mut l, "tick: passed in $WEBSITE s", 900.0, 816.0, 46.0, WHITE, since(b, 18.0, 0.2) * out, .Left)
+    f.draw(mut l, "tick: pushed 4e1c0de to main", 900.0, 874.0, 46.0, WHITE, since(b, 18.25, 0.2) * out, .Left)
+    f.draw(mut l, "tick: marked green on GitHub", 900.0, 932.0, 46.0, GREEN, since(b, 18.5, 0.2) * out, .Left)
+}
