@@ -1,0 +1,9 @@
+Package {
+    name: "tick"
+    version: "0.2.0"
+    entry: "tick.main"
+    deps: [Dep { name: "bug" }]
+    ffi: Ffi {
+        symbols: ["GetStdHandle", "GetConsoleMode", "SetConsoleMode", "SetConsoleOutputCP", "GetConsoleScreenBufferInfo"]
+    }
+}

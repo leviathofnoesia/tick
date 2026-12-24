@@ -1,0 +1,9 @@
+# What a commit must pass before `tick` pushes it.
+# Steps next to each other run at the same time. A blank line waits for the steps above it.
+
+check: %LOCALAPPDATA%\Blood\toolchains\v0.0.22\bin\blood.exe check
+
+lint: %LOCALAPPDATA%\Blood\toolchains\v0.0.22\bin\blood.exe lint
+tests: %LOCALAPPDATA%\Blood\toolchains\v0.0.22\bin\blood.exe test
+build: %LOCALAPPDATA%\Blood\toolchains\v0.0.22\bin\blood.exe build tick.main -o tick.exe
+film: %LOCALAPPDATA%\Blood\toolchains\v0.0.22\bin\blood.exe build film.main -o film.exe

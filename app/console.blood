@@ -1,0 +1,38 @@
+/// The Windows console: turning on color, and asking how big it is.
+namespace tick
+
+@repr(C)
+@derive(Copy)
+priv struct ScreenInfo { size: u32, cursor: u32, attributes: u16, left: i16, top: i16, right: i16, bottom: i16, largest_x: i16, largest_y: i16 }
+
+extern service Console {
+    fn handle(which: u32) -> u64 = "GetStdHandle";
+    fn mode(handle: u64, mut mode: u32) -> i32 = "GetConsoleMode";
+    fn set_mode(handle: u64, mode: u32) -> i32 = "SetConsoleMode";
+    fn set_codepage(page: u32) -> i32 = "SetConsoleOutputCP";
+    fn info(handle: u64, mut info: ScreenInfo) -> i32 = "GetConsoleScreenBufferInfo";
+}
+
+const OUTPUT: u32 = 0xFFFFFFF5
+const PROCESSED: u32 = 1
+const ESCAPES: u32 = 4
+const UTF8: u32 = 65001
+
+@derive(Copy)
+pub struct Size { cols: u64, rows: u64 }
+
+/// Gets the window ready for color and UTF-8. `.None` when output isn't going to a window.
+pub fn open_window() -> Option<Size> needs { Console } {
+    let out = Console.handle(OUTPUT)
+    let mode: u32 = 0
+    if Console.mode(out, mut mode) == 0 { return .None }
+    if Console.set_mode(out, mode | PROCESSED | ESCAPES) == 0 { return .None }
+    let _ = Console.set_codepage(UTF8)
+    window_size()
+}
+
+pub fn window_size() -> Option<Size> needs { Console } {
+    let info = ScreenInfo { size: 0, cursor: 0, attributes: 0, left: 0, top: 0, right: 0, bottom: 0, largest_x: 0, largest_y: 0 }
+    if Console.info(Console.handle(OUTPUT), mut info) == 0 { return .None }
+    .Some(Size { cols: (info.right - info.left + 1).to_u64(), rows: (info.bottom - info.top + 1).to_u64() })
+}

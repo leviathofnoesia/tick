@@ -1,0 +1,171 @@
+/// What the person sees: a living board in a terminal, plain lines everywhere else.
+namespace tick
+
+const RED: u32 = 0xDC1F3A
+const GREEN: u32 = 0x22C55E
+const DIM: u32 = 0x8A8A90
+const BAR: u64 = 18
+/// The bug's space, in letters.
+const BUG_COLS: u64 = 34
+const BUG_ROWS: u64 = 12
+/// Narrower than this, the board doesn't fit.
+const NARROW: u64 = 78
+
+pub struct View {
+    /// Whether the board is drawn. Otherwise steps are printed as plain lines when they finish.
+    live: bool,
+    /// The two lines above the steps, and the one under them.
+    head: str = "",
+    title: str = "",
+    note: str = "",
+    note_color: u32 = DIM,
+    size: Size = Size { cols: 0, rows: 0 },
+    /// Lines on the screen that the next drawing replaces.
+    drawn: u64 = 0,
+    pet: Pet,
+}
+
+pub fn View.open() -> View needs { Console, std.sys.Env, std.sys.Clock } {
+    let quiet = std.sys.Env.var("NO_COLOR") is .Some(_) || std.sys.Env.var("TERM") == .Some("dumb")
+    let size = if quiet { Option<Size>.None } else { open_window() }
+    let pet = Pet.new(std.sys.Clock.now())
+    if size is .Some(s) && s.cols >= NARROW && s.rows > BUG_ROWS + 3 {
+        View { live: true, size: s, pet: move pet }
+    } else {
+        View { live: false, pet: move pet }
+    }
+}
+
+/// How long to wait before the next drawing.
+pub fn View.pause(v: View) -> u64 { if v.live { SECOND / 15 } else { SECOND / 20 } }
+
+pub fn print(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(text)? }
+
+pub fn paint(color: u32, text: str) -> str {
+    "\x1b[38;2;${color >> 16 & 255};${color >> 8 & 255};${color & 255}m$text\x1b[39m"
+}
+
+/// Says what is going on right now.
+pub fn View.say(mut v: View, b: Board, text: str) needs { Console, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    v.note = text.clone()
+    if v.live { v.draw(b)? } else if !text.is_empty() { print("tick: $text\n")? }
+}
+
+/// Tells the plain view, and the bug, that a step ended.
+pub fn View.finished(mut v: View, t: Task) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    if t.state is .Passed { v.pet.feed(std.sys.Clock.now()) }
+    if v.live { return }
+    let word = match t.state { .Passed => "ok", .Stuck => "STUCK", _ => "FAILED" }
+    print("tick: $word ${t.name} ${span(t.ms)}\n")?
+}
+
+/// Draws the board over the last one.
+pub fn View.draw(mut v: View, b: Board) needs { Console, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    if !v.live { return }
+    v.size = window_size() ?? v.size
+    let text = v.lines(b)
+    let height = std.num.max(text.len(), BUG_ROWS)
+    if height + 2 > v.size.rows { v.live = false; return }
+    let progress = b.progress()
+    v.pet.live(std.sys.Clock.now(), progress)
+    let bug = v.pet.picture(BUG_COLS, BUG_ROWS)
+    // Everything between ?2026h and ?2026l appears at once. ?7l stops long lines from wrapping.
+    let out = "\x1b[?2026h\x1b[?25l\x1b[?7l"
+    if v.drawn > 0 { out.push("\x1b[${v.drawn}F") }
+    out.push("\x1b[J\n")
+    for i in 0..height {
+        if i < bug.len() { out.push(bug[i]) }
+        if i < text.len() { out.push("\x1b[${BUG_COLS + 3}G${text[i]}") }
+        out.push("\x1b[0m\n")
+    }
+    out.push("\x1b[?7h\x1b]9;4;${if v.pet.grey > 0.0 { "2" } else { "1" }};${(progress * 100.0).to_u64()}\x07\x1b[?2026l")
+    v.drawn = height + 1
+    print(out)?
+}
+
+/// Lets the bug finish its last move, then hands the terminal back.
+pub fn View.close(mut v: View, b: Board, won: bool, note: str) needs { Console, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    v.note = note.clone()
+    v.note_color = if won { GREEN } else { RED }
+    if v.live {
+        v.pet.end(std.sys.Clock.now(), won)
+        for _i in 0..20u64 {
+            v.draw(b)?
+            std.sys.Clock.sleep(std.time.millis(33))
+        }
+        v.release()?
+    } else { print("tick: $note\n")? }
+}
+
+/// Gives back the cursor and clears the progress in the taskbar.
+pub fn View.release(v: View) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if v.drawn > 0 { print("\x1b[?25h\x1b]9;4;0;0\x07\n")? }
+}
+
+/// How much of the work is behind us, from 0 to 1, going by how long each step usually takes.
+priv fn Board.progress(b: Board) -> f64 {
+    let done = 0.0
+    let all = 0.0
+    for t in b.tasks {
+        let usual = std.num.max(t.usual, 1000).to_f64()
+        all += usual
+        done += match t.state {
+            .Waiting => 0.0,
+            .Running => usual * std.f64.min(t.ms.to_f64() / usual, 0.95),
+            _ => usual,
+        }
+    }
+    if all == 0.0 { 0.0 } else { done / all }
+}
+
+priv fn View.lines(v: View, b: Board) -> Vec<str> {
+    let wide: u64 = 6
+    for t in b.tasks { wide = std.num.max(wide, t.name.len()) }
+    wide = std.num.min(wide, 16)
+    let room = v.size.cols - BUG_COLS - 3
+    let out: Vec<str> = ["", "\x1b[1m${v.head}\x1b[22m", paint(DIM, clip(v.title, room)), ""]
+    for t in b.tasks {
+        let name = clip(t.name, wide)
+        name.push(" ".repeat(wide - std.num.min(name.len(), wide)))
+        let time = span(t.ms)
+        out.push(match t.state {
+            .Waiting => paint(DIM, "· $name"),
+            .Passed => "${paint(GREEN, "√")} $name  ${paint(DIM, time)}",
+            .Stopped => paint(DIM, "× $name  stopped after $time"),
+            .Failed => paint(RED, "× $name  failed after $time"),
+            .Stuck => paint(RED, "× $name  stuck, stopped after $time"),
+            .Running => {
+                let used = wide + BAR + 14
+                let latest = if room > used + 12 { clip(t.latest, room - used) } else { "" }
+                "${paint(RED, "●")} $name  ${bar(t)}  $time  ${paint(DIM, latest)}"
+            }
+        })
+    }
+    out.push("")
+    out.push(paint(v.note_color, clip(v.note, room)))
+    out
+}
+
+/// How far a step is, going by last time. A step with no last time gets a light that runs along.
+priv fn bar(t: Task) -> str {
+    let full = "━".repeat(BAR)
+    let cell: u64 = 3
+    if t.usual == 0 {
+        let at = t.ms / 90 % (BAR - 3)
+        return "${paint(0x3A3A40, full[0..at * cell])}${paint(RED, full[0..3 * cell])}${paint(0x3A3A40, full[0..(BAR - 3 - at) * cell])}"
+    }
+    let on = std.num.min(t.ms * BAR / t.usual, BAR - 1)
+    "${paint(RED, full[0..on * cell])}${paint(0x3A3A40, full[0..(BAR - on) * cell])}"
+}
+
+/// At most `room` letters of `text`.
+priv fn clip(text: str, room: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n + 1 >= room && room < text.len() { out.push("…"); break }
+        out.push_scalar(c)
+        n += 1
+    }
+    out
+}

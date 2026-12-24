@@ -1,13 +1,7 @@
-/// The living part of the film: round shapes that melt together, lit in 3D and
+/// Living shapes: round shapes that melt together, lit in 3D and
 /// drawn as a coarse grid of dithered cells.
-namespace film
+namespace bug
 
-/// Pixels along one side of a cell.
-pub const CELL: u64 = 5
-pub const COLS: u64 = 384
-pub const ROWS: u64 = 216
-/// Cells in one unit of space. The picture is 2 units high with (0, 0) in the middle.
-const UNIT: f64 = 108.0
 const TILE: u64 = 8
 
 @derive(Copy)
@@ -20,10 +14,15 @@ pub struct Blob { ax: f64, ay: f64, az: f64, ar: f64, bx: f64, by: f64, bz: f64,
 @derive(Copy)
 pub enum Tint { Blood, Leaf, Bone }
 
-/// Light and tint for every cell.
-pub struct Cells { light: Vec<f64>, tint: Vec<u8> }
+/// A picture made of square cells, with (0, 0) in the middle. `unit` is how many cells one unit of space covers.
+pub struct Cells { cols: u64, rows: u64, unit: f64, light: Vec<f64>, tint: Vec<u8> }
 
-pub fn Cells.new() -> Cells { Cells { light: Vec.filled<f64>(COLS * ROWS, 0.0), tint: Vec.filled<u8>(COLS * ROWS, 0) } }
+pub fn Cells.new(cols: u64, rows: u64, unit: f64) -> Cells {
+    Cells { cols, rows, unit, light: Vec.filled<f64>(cols * rows, 0.0), tint: Vec.filled<u8>(cols * rows, 0) }
+}
+
+priv fn Cells.across(c: Cells, col: f64) -> f64 { (col - c.cols.to_f64() / 2.0) / c.unit }
+priv fn Cells.down(c: Cells, row: f64) -> f64 { (c.rows.to_f64() / 2.0 - row) / c.unit }
 
 pub fn ball(x: f64, y: f64, z: f64, r: f64, melt: f64, skin: Skin) -> Blob {
     Blob { ax: x, ay: y, az: z, ar: r, bx: x, by: y, bz: z, br: r, melt, skin }
@@ -84,32 +83,31 @@ priv fn shine(nx: f64, ny: f64, nz: f64) -> f64 {
 /// Draws the blobs into the cells they cover.
 pub fn Cells.flesh(mut c: Cells, blobs: Vec<Blob>) {
     let near: Vec<Blob> = []
-    let reach = TILE.to_f64() / UNIT * 0.75
-    for ty in 0..ROWS / TILE {
-        for tx in 0..COLS / TILE {
-            let mx = across((tx * TILE + TILE / 2).to_f64())
-            let my = down((ty * TILE + TILE / 2).to_f64())
+    // At least one cell wide, or it gets lost in a small picture.
+    let lid = std.f64.max(0.03, 1.1 / c.unit)
+    let reach = TILE.to_f64() / c.unit * 0.75
+    for ty in 0..(c.rows + TILE - 1) / TILE {
+        for tx in 0..(c.cols + TILE - 1) / TILE {
+            let mx = c.across((tx * TILE + TILE / 2).to_f64())
+            let my = c.down((ty * TILE + TILE / 2).to_f64())
             near.clear()
             for b in blobs {
                 let flat = Blob { az: 0.0, bz: 0.0, ..b }
                 if flat.distance(mx, my, 0.0) < reach + b.melt * 0.5 { near.push(b) }
             }
             if near.is_empty() { continue }
-            for y in ty * TILE..(ty + 1) * TILE {
-                for x in tx * TILE..(tx + 1) * TILE {
-                    let v = look(near, across(x.to_f64() + 0.5), down(y.to_f64() + 0.5))
-                    if v >= 0.0 { c.light[y * COLS + x] = v }
+            for y in ty * TILE..std.num.min((ty + 1) * TILE, c.rows) {
+                for x in tx * TILE..std.num.min((tx + 1) * TILE, c.cols) {
+                    let v = look(near, c.across(x.to_f64() + 0.5), c.down(y.to_f64() + 0.5), lid)
+                    if v >= 0.0 { c.light[y * c.cols + x] = v }
                 }
             }
         }
     }
 }
 
-priv fn across(col: f64) -> f64 { (col - COLS.to_f64() / 2.0) / UNIT }
-priv fn down(row: f64) -> f64 { (ROWS.to_f64() / 2.0 - row) / UNIT }
-
 /// Follows one straight ray into the scene. Returns its light, or -1 for a miss.
-priv fn look(near: Vec<Blob>, x: f64, y: f64) -> f64 {
+priv fn look(near: Vec<Blob>, x: f64, y: f64, lid: f64) -> f64 {
     let z = 1.6
     let hit = false
     for _i in 0..48u64 {
@@ -128,7 +126,7 @@ priv fn look(near: Vec<Blob>, x: f64, y: f64) -> f64 {
         if b.skin is .Eye { eye = std.f64.min(eye, Blob { az: z, bz: z, ..b }.distance(x, y, z)) }
     }
     // A dark lid keeps the eyes clear of the highlight.
-    if skin is .Flesh && eye < 0.03 { return 0.2 }
+    if skin is .Flesh && eye < lid { return 0.2 }
     let e = 0.004
     let gx = field(near, x + e, y, z) - field(near, x - e, y, z)
     let gy = field(near, x, y + e, z) - field(near, x, y - e, z)
@@ -145,13 +143,13 @@ priv fn look(near: Vec<Blob>, x: f64, y: f64) -> f64 {
 
 /// Lights every cell inside the box with `f(x, y)`, keeping whichever light is stronger.
 pub fn Cells.paint(mut c: Cells, x0: f64, y0: f64, x1: f64, y1: f64, f: |f64, f64| -> f64 from {}) {
-    for row in 0..ROWS {
-        let y = down(row.to_f64() + 0.5)
+    for row in 0..c.rows {
+        let y = c.down(row.to_f64() + 0.5)
         if y < y0 || y > y1 { continue }
-        for col in 0..COLS {
-            let x = across(col.to_f64() + 0.5)
+        for col in 0..c.cols {
+            let x = c.across(col.to_f64() + 0.5)
             if x < x0 || x > x1 { continue }
-            let i = row * COLS + col
+            let i = row * c.cols + col
             c.light[i] = std.f64.max(c.light[i], f(x, y))
         }
     }
@@ -195,37 +193,28 @@ priv fn threshold(col: u64, row: u64) -> f64 { (BAYER[(row % 4) * 4 + col % 4].t
 /// Turns the cells within `r` of a point into `tint`, with a ragged edge.
 pub fn Cells.dye(mut c: Cells, x: f64, y: f64, r: f64, tint: Tint) {
     let to: u8 = match tint { .Blood => 0, .Leaf => 1, .Bone => 2 }
-    for row in 0..ROWS {
-        for col in 0..COLS {
-            let dx = across(col.to_f64()) - x
-            let dy = down(row.to_f64()) - y
-            if (dx * dx + dy * dy).sqrt() + threshold(col, row) * 0.3 < r { c.tint[row * COLS + col] = to }
+    for row in 0..c.rows {
+        for col in 0..c.cols {
+            let dx = c.across(col.to_f64()) - x
+            let dy = c.down(row.to_f64()) - y
+            if (dx * dx + dy * dy).sqrt() + threshold(col, row) * 0.3 < r { c.tint[row * c.cols + col] = to }
         }
     }
 }
 
-/// Six steps from dark to bright for each tint, as the rasterizer stores them: alpha, blue, green, red.
+/// Six steps from dark to bright for each tint: blue, green, red.
 const SHADES: [u32; 18] = [
-    0xFF0A0A0A, 0xFF1A0E38, 0xFF2A1682, 0xFF3A1FDC, 0xFF8062FF, 0xFFECF3FF,
-    0xFF0A0A0A, 0xFF18300A, 0xFF2F6A0E, 0xFF5EC522, 0xFFA8F082, 0xFFF0FFF2,
-    0xFF0A0A0A, 0xFF242424, 0xFF4A4A4C, 0xFF7C7C80, 0xFFB4B4BA, 0xFFF0F0F0,
+    0x0A0A0A, 0x1A0E38, 0x2A1682, 0x3A1FDC, 0x8062FF, 0xECF3FF,
+    0x0A0A0A, 0x18300A, 0x2F6A0E, 0x5EC522, 0xA8F082, 0xF0FFF2,
+    0x0A0A0A, 0x242424, 0x4A4A4C, 0x7C7C80, 0xB4B4BA, 0xF0F0F0,
 ]
 
-/// Fills the whole picture from the cells.
-pub fn Cells.print(c: Cells, mut l: Layer) {
-    let pixels = l.canvas.pixels.slice_mut(0, W * H * 4)
-    for row in 0..ROWS {
-        for col in 0..COLS {
-            let i = row * COLS + col
-            let v = std.f64.clamp(c.light[i], 0.0, 1.0) * 5.0
-            let step = v.floor()
-            if v - step > threshold(col, row) { step += 1.0 }
-            let color = SHADES[c.tint[i].to_u64() * 6 + step.to_u64()]
-            for y in row * CELL..(row + 1) * CELL {
-                for x in col * CELL..(col + 1) * CELL {
-                    std.bytes.store_u32_le_slice(mut pixels, (y * W + x) * 4, color)
-                }
-            }
-        }
-    }
+/// The color of one cell as 0xBBGGRR, dithered between two shades. `.None` where nothing is lit.
+pub fn Cells.color(c: Cells, col: u64, row: u64) -> Option<u32> {
+    let i = row * c.cols + col
+    let v = std.f64.clamp(c.light[i], 0.0, 1.0) * 5.0
+    let step = v.floor()
+    if v - step > threshold(col, row) { step += 1.0 }
+    if step == 0.0 { return .None }
+    .Some(SHADES[c.tint[i].to_u64() * 6 + step.to_u64()])
 }

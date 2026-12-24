@@ -2,80 +2,86 @@
 
 # tick
 
-**CI on your own machine.** It checks your last commit in a clean copy, pushes it if it passes, and gives it a green tick on GitHub.
+**CI on your own machine.** Type `tick` where you typed `git push`. It checks your last commit in a clean copy, pushes it if it passes, and gives it a green tick on GitHub.
 
-[Install](#install) · [Set up a repo](#set-up-a-repo) · [Numbers](#numbers) · [For agents](#for-agents)
+[Install](#install) · [Use](#use) · [Your own steps](#your-own-steps) · [Numbers](#numbers) · [For agents](#for-agents)
 
 </div>
 
-https://github.com/user-attachments/assets/c7281707-5c62-4aaf-bfb8-f5aafec2b168
-
-```text
-> tick
-tick: checking 4e1c0de on main
-...your own check runs here...
-tick: passed in 30 s
-tick: pushed 4e1c0de to main
-tick: marked green on GitHub
-```
+https://github.com/user-attachments/assets/d04fd2e1-2f06-4b68-a1c3-d6848db282b4
 
 Private repos get a fixed number of GitHub Actions minutes each month. `tick` uses none. There is no server, no queue and no YAML: one small program, written in [Blood](https://blood-lang.org).
 
-- **It checks what you committed.** The check runs in a fresh copy, so a file you forgot to commit makes it fail here and not for the next person.
-- **If it fails, nothing leaves.** The push happens only after a pass, and it pushes the exact commit that was checked.
-- **If it hangs, it dies.** After 45 minutes `tick` stops the check and everything the check started. The same happens if you close `tick` halfway.
+- **No setup.** It reads your project and works out the steps: install, types, lint, tests, build.
+- **Everything at once.** Steps that don't need each other run at the same time, and you see every failure in one go.
+- **It checks what you committed.** The check runs in a clean copy, so a file you forgot to commit fails here and not for the next person.
+- **If it fails, nothing leaves.** You get the end of each failed step, not a thousand lines of log.
+- **It remembers.** Files that passed once are not checked again. Try your work, commit it, and the push is instant.
+- **If it hangs, it dies.** After 45 minutes `tick` stops a step and everything the step started. The same happens if you close `tick` halfway.
+
+![tick checking its own repo: the bug on the left, the steps with their bars on the right](docs/board.png)
 
 ## Install
 
-You need Windows 10 or 11, [PowerShell 7](https://aka.ms/powershell), Git, and the [GitHub CLI](https://cli.github.com) signed in with `gh auth login`.
+You need Windows 10 or 11, Git, and the [GitHub CLI](https://cli.github.com) signed in with `gh auth login`.
 
 Download `tick.exe` from the [latest release](https://github.com/leviathofnoesia/tick/releases/latest) and put it in a folder on your `PATH`. The program isn't signed, so Windows may ask before it runs the first time. It needs a processor from about 2013 or newer (Intel Haswell, AMD Zen). If Windows says `VCRUNTIME140.dll` is missing, install Microsoft's [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 
-## Set up a repo
+## Use
 
-Commit a `scripts/check.ps1` that runs your checks:
-
-```powershell
-$ErrorActionPreference = 'Stop'
-$PSNativeCommandUseErrorActionPreference = $true
-
-npm ci
-npm test
-npm run build
+```text
+tick        check the last commit, push it if it passes, mark it green on GitHub
+tick try    check your files as they are now, without a commit or a push
+tick log    show the last checks
+tick init   write down what tick checks here, so you can change it
+tick clean  forget this repo: its copy, its logs and its past checks
 ```
 
-Keep the first two lines. They make PowerShell stop at the first command that fails.
-
-Then use `tick` where you used `git push`:
-
-```powershell
-tick            # check, push, mark green
-tick --no-push  # only check
-```
+`tick try` includes the changes you didn't commit yet, and leaves your index and your history alone.
 
 To push without a check, use `git push`. That commit gets no tick.
 
-`tick` runs the script with your account and your files in reach, like any script you start yourself. Don't use it to check code you don't trust.
+## Your own steps
+
+`tick` knows projects with a `package.json` (npm, pnpm, Yarn or Bun), a `Cargo.toml`, or a `package.blood`. To change what it runs, or to use it for anything else, commit a `.tick` file. `tick init` writes one to start from.
+
+```text
+# A step is a name and a command.
+install: npm ci
+
+# Steps next to each other run at the same time.
+types: npm run typecheck
+lint: npm run lint
+tests: npm test
+
+# A blank line waits for the steps above it.
+build: npm run build
+```
+
+Commands run in `cmd`, so `&&` and `%NAME%` work. A line like `NODE_ENV=production` sets a variable for every step. `CI` is always `1`.
+
+`npm ci` deletes `node_modules` before it installs. `tick` already empties that folder when a lockfile changes, so `if not exist node_modules\.package-lock.json npm ci` is a faster line that checks the same thing.
+
+`tick` runs the steps with your account and your files in reach, like any command you type yourself. Don't use it to check code you don't trust.
 
 ## Numbers
 
 Measured on 24 December 2026 on one 12-thread Windows 11 PC that was also doing other work.
 
-| Project | Its check | Median | Range | Runs |
+| Project | Its steps | First check | Next checks | One by one, version 0.1 |
 |---|---|---|---|---|
-| Website | Install, types, lint, build, link checks | **30 s** | 27–39 s | 5 |
-| Rust app and server | Formatting, all tests | **64 s** | 44–89 s | 4 |
-| App, API and portal | Rust checks, 217 portal tests, build | **210 s** | 134–240 s | 3 |
+| Website | Install, types, lint, build, link checks | 27 s | **26 s** | 30 s |
+| Rust app and server | Formatting, all tests | 89 s | **15 s** | 64 s |
+| App, API and portal | Rust checks, 217 portal tests, build | 88 s | **48 s** | 210 s |
 
-These are the times `tick` prints. They depend on your PC and your script, so they say little about `tick` itself. This is its own share:
+"Next checks" is the median of three checks of the same code, with the memory of past passes turned off. A commit that changes Rust code also pays for building that change. Version 0.1 ran one step after another in a new copy each time.
 
 | | |
 |---|---|
 | GitHub Actions minutes | **0** |
-| Added to an empty check | **0.4 s** (662 ms against 254 ms, median of 15 runs) |
-| Deleting the copy afterwards | About **8 s** for the 26,000 files a web project installs. Your commit is already pushed by then |
-| Source | **156 lines** of Blood, two tests included |
-| Download | **567 KB**, one file |
+| Files that already passed | **0.4 s** (median of 15 runs) |
+| A check with nothing in it | **0.6 s** (median of 15 runs) |
+| Download | **886 KB**, one file |
 
 ## For agents
 
@@ -91,16 +97,19 @@ Then add this line to your repo's `AGENTS.md`:
 Push with `tick`, not `git push`.
 ```
 
+Away from a terminal, `tick` prints one short line for each step and no colors.
+
 ## How it works
 
-1. It clones your repo into `%TEMP%\tick\OWNER-REPO` and checks out the last commit there. The path stays the same, so tools like Cargo can reuse earlier builds. A lock keeps two runs apart.
-2. It runs `scripts/check.ps1`. Exit code 0 passes and anything else fails.
-3. It pushes that commit to your current branch on `origin`.
-4. It sets a [commit status](https://docs.github.com/en/rest/commits/statuses) named `tick` through `gh`.
+1. It asks origin whether your branch can be pushed at all, so you hear "pull first" before the check and not after it.
+2. It keeps one copy of your repo in `%TEMP%\tick`. Each check puts your commit's files there and removes everything else, except `node_modules`, `target` and `.blood`. Those stay so the next check starts warm. `node_modules` goes too when a `package.json` or a lockfile changed. A second `tick` in the same repo waits for the first.
+3. It runs the steps. Exit code 0 passes and anything else fails.
+4. It pushes that exact commit to your current branch on `origin`.
+5. It sets a [commit status](https://docs.github.com/en/rest/commits/statuses) named `tick` through `gh`, with the time each step took.
 
 The green tick means that whoever pushed ran the check. It's a promise from you, not a proof from GitHub.
 
-It works with GitHub remotes only. Submodules are not checked out.
+The copy takes the disk space of your dependencies and builds. `tick clean` gives it back. Submodules are not checked out. A repo that isn't on GitHub gets checked and pushed, without the green tick.
 
 ## Build
 
@@ -111,7 +120,7 @@ blood test
 blood build tick.main -o tick.exe
 ```
 
-The film is a Blood program too. [`film/`](film/) draws every frame and makes every sound, and ffmpeg compresses the result. `film/render.ps1` rebuilds it.
+[`app/`](app/) is the tool, [`bug/`](bug/) draws the tick, and [`film/`](film/) draws every frame and makes every sound of the film. ffmpeg compresses the result. `film/render.ps1` rebuilds it.
 
 ## License
 

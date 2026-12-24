@@ -1,0 +1,73 @@
+/// What `tick` remembers about a repo: one line for every check it ran.
+namespace tick
+
+@derive(std.Json)
+pub struct Entry { when: i64, sha: str, tree: str, title: str, passed: bool, ms: u64, steps: Vec<Took> }
+
+@derive(std.Json)
+pub struct Took { name: str, ms: u64 }
+
+pub struct Diary { path: str, entries: Vec<Entry> }
+
+/// A line that can't be read is skipped: the worst that happens is one more check.
+pub fn Diary.open(path: str) -> Diary needs { std.sys.Fs } {
+    let entries: Vec<Entry> = []
+    let text = std.sys.Fs.read_text(path) ?? ""
+    for line in text.lines() {
+        let e = std.json.decode<Entry>(line) ?? continue
+        entries.push(move e)
+    }
+    Diary { path: path.clone(), entries: move entries }
+}
+
+pub fn Diary.add(mut d: Diary, move e: Entry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let line = std.json.encode<Entry>(e)
+    line.push("\n")
+    let file = std.sys.Fs.open(d.path, .Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, line)?
+    d.entries.push(move e)
+}
+
+/// The newest pass of exactly these files.
+pub fn Diary.pass_of(d: Diary, tree: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..d.entries.len() { if d.entries[i].passed && d.entries[i].tree == tree { found = .Some(i) } }
+    found
+}
+
+/// How long `step` took the last time it ran in a check that passed. 0 when it never did.
+pub fn Diary.usual(d: Diary, step: str) -> u64 {
+    let ms: u64 = 0
+    for e in d.entries { if e.passed { for s in e.steps { if s.name == step { ms = s.ms } } } }
+    ms
+}
+
+/// A length of time in words, short enough for a table.
+pub fn span(ms: u64) -> str {
+    if ms < 10000 { return "${ms / 1000}.${ms % 1000 / 100} s" }
+    let s = ms / 1000
+    if s < 100 { return "$s s" }
+    if s < 6000 { return "${s / 60} m ${s % 60} s" }
+    "${s / 3600} h ${s % 3600 / 60} m"
+}
+
+pub fn ago(seconds: i64) -> str {
+    let s = std.num.max(seconds, 0)
+    if s < 60 { return "just now" }
+    if s < 3600 { return "${s / 60} min ago" }
+    if s < 86400 { return "${s / 3600} h ago" }
+    "${s / 86400} d ago"
+}
+
+test "the diary knows which files passed and how long steps usually take" {
+    provide { std.sys.MemFs } {
+        let d = Diary.open("diary")
+        d.add(Entry { when: 1, sha: "a", tree: "t1", title: "a \"quoted\" title", passed: true, ms: 9, steps: [Took { name: "lint", ms: 5 }] })?
+        d.add(Entry { when: 2, sha: "b", tree: "t2", title: "", passed: false, ms: 9, steps: [Took { name: "lint", ms: 7 }] })?
+        let again = Diary.open("diary")
+        assert again.entries.len() == 2 && again.entries[0].title == "a \"quoted\" title"
+        assert again.pass_of("t1") is .Some(_) && again.pass_of("t2") is .None
+        assert again.usual("lint") == 5 && again.usual("tests") == 0
+    }
+}

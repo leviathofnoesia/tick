@@ -1,5 +1,5 @@
 /// The star: a tick, which drinks commits and turns into the other kind of tick.
-namespace film
+namespace bug
 
 @derive(Copy)
 pub struct Bug {

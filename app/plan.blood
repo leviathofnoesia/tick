@@ -1,0 +1,148 @@
+/// What to check: read from the repo's `.tick` file, or worked out from the project itself.
+namespace tick
+
+pub const FILE: str = ".tick"
+
+/// One command. Steps in the same `group` run at the same time.
+pub struct Step { name: str, run: str, group: u64 }
+
+pub struct Plan { steps: Vec<Step>, env: Vec<(str, str)> }
+
+priv fn Plan.empty() -> Plan { Plan { steps: [], env: [] } }
+
+priv fn Plan.add(mut p: Plan, group: u64, name: str, run: str) {
+    p.steps.push(Step { name: name.clone(), run: run.clone(), group })
+}
+
+/// How many groups the plan has.
+pub fn Plan.groups(p: Plan) -> u64 { if p.steps.is_empty() { 0 } else { p.steps[p.steps.len() - 1].group + 1 } }
+
+priv fn is_variable(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = (c >= 'A' && c <= 'Z') || c == '_'
+        if !letter && !(i > 0 && c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+/// Reads a `.tick` file: `name: command` lines, with a blank line where the next steps must wait.
+pub fn Plan.parse(text: str) -> Plan fails { Stop } {
+    let plan = Plan.empty()
+    let group: u64 = 0
+    let gap = false
+    let n: u64 = 0
+    for raw in text.lines() {
+        n += 1
+        let line = raw.trim()
+        if line.is_empty() { gap = true; continue }
+        if line.starts_with("#") { continue }
+        let equals = line.find("=") ?? line.len()
+        if is_variable(line[0..equals]) && equals < line.len() {
+            plan.env.push((line[0..equals].clone(), line[equals + 1..line.len()].clone()))
+            continue
+        }
+        let colon = line.find(":") ?? fail Stop { why: "$FILE line $n should look like `name: command`" }
+        let name = line[0..colon].trim()
+        let run = line[colon + 1..line.len()].trim()
+        if name.is_empty() || run.is_empty() { fail Stop { why: "$FILE line $n should look like `name: command`" } }
+        if gap && !plan.steps.is_empty() { group += 1 }
+        gap = false
+        plan.add(group, name, run)
+    }
+    if plan.steps.is_empty() { fail Stop { why: "$FILE has no steps in it" } }
+    move plan
+}
+
+/// The same plan as text, ready to be saved as a `.tick` file.
+pub fn Plan.show(p: Plan) -> str {
+    let out = "# What `tick` runs before it pushes. Steps next to each other run at the same time.\n# A blank line waits for the steps above it.\n"
+    let group = std.u64.MAX
+    for s in p.steps {
+        if s.group != group { out.push("\n") }
+        group = s.group
+        out.push("${s.name}: ${s.run}\n")
+    }
+    out
+}
+
+/// Works out a plan from the files in `dir`.
+pub fn Plan.guess(dir: str) -> Plan needs { std.sys.Fs } fails { std.sys.IoError } {
+    let plan = Plan.empty()
+    let next: u64 = 0
+    if std.sys.Fs.exists(std.path.join(dir, "package.json"))? {
+        let lock = ""
+        for file in ["bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", "package-lock.json"] {
+            if lock.is_empty() && std.sys.Fs.exists(std.path.join(dir, file))? { lock = file.clone() }
+        }
+        let text = std.sys.Fs.read_text(std.path.join(dir, "package.json")) ?? "{}"
+        plan.javascript(text, lock)
+        next = plan.groups()
+    }
+    if std.sys.Fs.exists(std.path.join(dir, "Cargo.toml"))? {
+        plan.add(next, "format", "cargo fmt --all -- --check")
+        plan.add(next, "rust", "cargo test --workspace")
+        next += 1
+    }
+    if std.sys.Fs.exists(std.path.join(dir, "package.blood"))? || std.sys.Fs.exists(std.path.join(dir, "workspace.blood"))? {
+        plan.add(next, "blood", "blood check")
+        plan.add(next + 1, "lint", "blood lint")
+        plan.add(next + 1, "tests", "blood test")
+    }
+    move plan
+}
+
+/// Install, then every check the project has a script for, then the build.
+priv fn Plan.javascript(mut p: Plan, manifest: str, lock: str) {
+    let tool = "npm"
+    let install = "npm install"
+    if lock.starts_with("bun") { tool = "bun"; install = "bun install --frozen-lockfile" }
+    else if lock.starts_with("pnpm") { tool = "pnpm"; install = "pnpm install --frozen-lockfile" }
+    else if lock.starts_with("yarn") { tool = "yarn"; install = "yarn install --frozen-lockfile" }
+    // `npm ci` starts by deleting node_modules. This file is only there after an install that finished.
+    else if !lock.is_empty() { install = "if not exist node_modules\\.package-lock.json npm ci" }
+    let scripts = std.json.Value.parse(manifest) ?? return
+    let .Some(all) = scripts.get_view("scripts") else { return }
+    p.add(0, "install", install)
+    let before = p.steps.len()
+    let known = [
+        ("types", ["typecheck", "type-check", "check-types", "types"]),
+        ("lint", ["lint", "lint:check", "", ""]),
+        ("format", ["format:check", "fmt:check", "prettier:check", ""]),
+        ("tests", ["test:run", "test", "", ""]),
+        ("build", ["build", "", "", ""]),
+    ]
+    for (name, scripts) in known {
+        for script in scripts {
+            let .Some(v) = all.get_view(script) else { continue }
+            let .Some(body) = v.as_str() else { continue }
+            // npm writes this one for you, and it always fails.
+            if body.contains("no test specified") { continue }
+            let group: u64 = if name != "build" || p.steps.len() == before { 1 } else { 2 }
+            p.add(group, name, "$tool run $script")
+            break
+        }
+    }
+}
+
+test "a blank line in .tick starts the next group" {
+    let p = Plan.parse("# notes\nCI_PORT=80\n\ninstall: npm ci\n\n# together\ntypes: npm run types\nlint: npx oxlint --rule a:b\n\n\nbuild: npm run build\n")?
+    assert p.env.len() == 1 && p.env[0].1 == "80"
+    assert p.steps.len() == 4 && p.groups() == 3
+    assert p.steps[1].group == 1 && p.steps[2].group == 1 && p.steps[3].group == 2
+    assert p.steps[2].run == "npx oxlint --rule a:b"
+    assert Plan.parse(p.show())?.groups() == 3
+}
+
+test "a project without a .tick file still gets its own checks" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("package.json", r#"{"scripts":{"dev":"x","test":"echo \"Error: no test specified\" && exit 1","lint":"oxlint","typecheck":"tsc","build":"next build"}}"#)?
+        std.sys.write_text("bun.lock", "")?
+        std.sys.write_text("Cargo.toml", "")?
+        let p = Plan.guess(".")?
+        let names: Vec<str> = []
+        for s in p.steps { names.push("${s.group} ${s.run}") }
+        assert std.text.join(names, "; ") == "0 bun install --frozen-lockfile; 1 bun run typecheck; 1 bun run lint; 2 bun run build; 3 cargo fmt --all -- --check; 3 cargo test --workspace"
+    }
+}

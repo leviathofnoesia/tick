@@ -1,0 +1,91 @@
+/// The bug on the board. It walks while steps run, drinks when one passes, turns grey when one
+/// fails, and becomes a green check mark when everything is done.
+namespace tick
+
+pub struct Pet {
+    began: u64,
+    now: u64,
+    /// How much it has drunk, and how fast that is changing.
+    fat: f64 = 1.0,
+    swell: f64 = 0.0,
+    /// When each drop of blood set off.
+    drops: Vec<u64>,
+    /// 0 to 1: how much of a green check mark it is, and how grey it is.
+    mark: f64 = 0.0,
+    grey: f64 = 0.0,
+    ended: u64 = 0,
+    won: bool = false,
+}
+
+const DROP: f64 = 0.45
+
+pub fn Pet.new(now: u64) -> Pet { Pet { began: now, now, drops: [] } }
+
+pub fn Pet.feed(mut p: Pet, now: u64) { p.drops.push(now) }
+
+pub fn Pet.end(mut p: Pet, now: u64, won: bool) {
+    p.ended = now
+    p.won = won
+}
+
+priv fn seconds(from: u64, to: u64) -> f64 { (to - from).to_f64() / SECOND.to_f64() }
+
+/// Moves the bug on to `now`. `progress` is how full it should be.
+pub fn Pet.live(mut p: Pet, now: u64, progress: f64) {
+    let dt = std.f64.min(seconds(p.now, now), 0.1)
+    p.now = now
+    let want = 1.0 + 0.45 * progress
+    // A soft spring, in small steps so it stays calm at any frame rate.
+    for _i in 0..8u64 {
+        p.swell += ((want - p.fat) * 160.0 - p.swell * 9.0) * dt / 8.0
+        p.fat += p.swell * dt / 8.0
+    }
+    if p.ended > 0 {
+        let t = seconds(p.ended, now)
+        if p.won { p.mark = std.f64.min(1.0 - std.f64.exp(-9.0 * t) * std.f64.cos(t * 14.0), 1.12) } else { p.grey = std.f64.min(t * 2.5, 1.0) }
+    }
+}
+
+/// The bug as `rows` lines of `cols` letters. Each letter holds two square cells, one above the other.
+pub fn Pet.picture(p: Pet, cols: u64, rows: u64) -> Vec<str> {
+    let c = bug.Cells.new(cols, rows * 2, 15.0)
+    let blobs: Vec<bug.Blob> = []
+    let t = seconds(p.began, p.now)
+    for d in p.drops {
+        let k = seconds(d, p.now) / DROP
+        if k > 1.0 { continue }
+        let x = bug.mix(1.0, 0.1, k)
+        let y = 0.35 * std.f64.sin(k * std.f64.PI)
+        blobs.push(bug.limb(x, y, 0.09, x + 0.12, y + 0.05, 0.02, 0.4, 0.1, .Flesh))
+    }
+    let blink = if t.fract() < 0.12 && t.to_u64() % 4 == 3 { 0.1 } else { 1.0 }
+    let beat = 0.03 * std.f64.exp(-5.0 * (t * 1.6).fract())
+    bug.Bug {
+        x: 0.0, y: -0.12 * p.grey, size: bug.mix(1.45, 1.35, p.mark), fat: p.fat + beat * (1.0 - p.grey),
+        legs: 1.0 - std.f64.min(p.mark * 2.0, 1.0), walk: if p.ended > 0 { 0.0 } else { t * 7.0 + 0.01 },
+        eyes: blink * (1.0 - 0.75 * p.grey), glance: 1.0 - p.grey, mark: p.mark,
+    }.pose(mut blobs)
+    c.flesh(blobs)
+    if p.mark > 0.0 { c.dye(0.0, 0.0, seconds(p.ended, p.now) * 5.0, .Leaf) }
+    if p.grey > 0.0 { c.dye(0.0, 0.0, p.grey * 2.0, .Bone) }
+    let out: Vec<str> = []
+    for row in 0..rows {
+        let line = ""
+        for col in 0..cols {
+            let top = c.color(col, row * 2)
+            let low = c.color(col, row * 2 + 1)
+            match (top, low) {
+                (.None, .None) => line.push("\x1b[0m "),
+                (.Some(a), .None) => line.push("\x1b[0;38;2;${rgb(a)}m▀"),
+                (.None, .Some(b)) => line.push("\x1b[0;38;2;${rgb(b)}m▄"),
+                (.Some(a), .Some(b)) => line.push("\x1b[38;2;${rgb(a)};48;2;${rgb(b)}m▀"),
+            }
+        }
+        line.push("\x1b[0m")
+        out.push(line)
+    }
+    out
+}
+
+/// 0xBBGGRR as the terminal wants it.
+priv fn rgb(c: u32) -> str { "${c & 255};${c >> 8 & 255};${c >> 16 & 255}" }

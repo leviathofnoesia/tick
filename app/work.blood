@@ -1,0 +1,182 @@
+/// Runs steps, several at once, and makes sure none of them can outlive `tick`.
+namespace tick
+
+pub const SECOND: u64 = 1000000000
+/// A step still running after this is stuck.
+pub const STEP_LIMIT: u64 = 45 * 60 * SECOND
+
+@derive(Copy)
+pub enum State { Waiting, Running, Passed, Failed, Stuck, Stopped }
+
+/// One step on the board.
+pub struct Task {
+    name: str,
+    group: u64,
+    state: State,
+    /// Milliseconds it ran for, or has been running for.
+    ms: u64,
+    /// What it took last time. 0 when it never ran.
+    usual: u64,
+    log: str,
+    /// The newest line it printed.
+    latest: str,
+}
+
+pub struct Board { tasks: Vec<Task> }
+
+pub fn Board.add(mut b: Board, name: str, group: u64, usual: u64, logs: str) {
+    let log = std.path.join(logs, "${b.tasks.len() + 1}-${file_name(name)}.log")
+    b.tasks.push(Task { name: name.clone(), group, state: .Waiting, ms: 0, usual, log, latest: "" })
+}
+
+/// A step's name with only what a file name may hold.
+priv fn file_name(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        out.push(if plain { name[i..i + 1] } else { "-" })
+    }
+    out
+}
+
+@derive(Copy)
+pub enum Outcome { Passed, Failed, Interrupted }
+
+priv linear struct Kid { child: std.sys.IoChild, at: u64, began: u64 }
+
+/// Runs one command for each task from `first` on. Tasks in the same group run together, and a group
+/// starts only when the one before it passed. Ctrl-C arrives through `interrupts`.
+pub fn Board.run(mut b: Board, first: u64, commands: Vec<std.sys.Command>, limit: u64, interrupts: std.sys.SignalWatcher, mut view: View) -> Outcome
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, Console } fails { std.sys.IoError } {
+    let next = first
+    let end = first + commands.len()
+    while next < end {
+        let group = b.tasks[next].group
+        let kids = Vec.new_linear<Kid>()
+        defer kids.drain_with() { move k => stop(move k) }
+        let failed = false
+        while next < end && b.tasks[next].group == group {
+            b.tasks[next].state = .Running
+            try { kids.push_linear(start(commands[next - first], next, b.tasks[next].log)?) } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.write_text(b.tasks[next].log, "Could not start ${commands[next - first].program}: ${kind.message()}\n")?
+                    b.tasks[next].state = .Failed
+                    failed = true
+                    view.finished(b.tasks[next])?
+                }
+            }
+            next += 1
+        }
+        while kids.len_linear() > 0 {
+            if std.sys.Signals.wait(interrupts, .Some(view.pause()))? is .Some(_) {
+                for i in first..end { if b.tasks[i].state is .Running { b.tasks[i].state = .Stopped } }
+                return .Interrupted
+            }
+            let busy = Vec.new_linear<Kid>()
+            defer busy.drain_with() { move k => stop(move k) }
+            while !kids.is_empty_linear() {
+                let k = kids.pop_linear() ?? break
+                let at = k.at
+                let ran = std.sys.Clock.now() - k.began
+                b.tasks[at].ms = ran / 1000000
+                if view.live { b.tasks[at].latest = last_line(b.tasks[at].log) }
+                let exit = k.child.try_wait() ?? .Some(.Unknown)
+                if exit is .None && ran < limit { busy.push_linear(move k); continue }
+                // Also ends whatever the step left running, so nothing keeps the copy's files open.
+                stop(move k)
+                b.tasks[at].state = match exit { .None => .Stuck, .Some(.Code(0)) => .Passed, _ => .Failed }
+                if !(b.tasks[at].state is .Passed) { failed = true }
+                view.finished(b.tasks[at])?
+            }
+            std.mem.swap(mut kids, mut busy)
+            view.draw(b)?
+        }
+        if failed { return .Failed }
+    }
+    .Passed
+}
+
+priv fn stop(move k: Kid) needs { std.sys.Process } {
+    let Kid { child, .. } = move k
+    child.abort()
+}
+
+priv fn start(command: std.sys.Command, at: u64, log: str) -> Kid needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone(), append: false }, stderr: .File { path: log.clone(), append: false }, own_group: true, reset_sigpipe: true,
+    })?
+    Kid { child: move child, at, began: std.sys.Clock.now() }
+}
+
+/// The end of a log as plain lines, with colors and redrawn progress bars taken out.
+pub fn tail(path: str, bytes: u64) -> Vec<str> needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let size = std.sys.Fs.size(file)?
+        let from = if size > bytes { size - bytes } else { 0 }
+        std.sys.Fs.read_at(file, from, size - from, mut raw)?
+    } catch { std.sys.IoError { .. } => 0 }
+    let lines: Vec<str> = []
+    let line = ""
+    let escape: u64 = 0
+    for c in std.text.from_utf8_lossy(raw).chars() {
+        // 1: just after ESC. 2: inside ESC [ ... letter. 3: inside ESC ] ... BEL.
+        if escape == 1 { escape = if c == 91 { 2 } else if c == 93 { 3 } else { 0 }; continue }
+        if escape == 2 { if c >= 64 && c <= 126 { escape = 0 }; continue }
+        if escape == 3 { if c == 7 || c == 92 { escape = 0 }; continue }
+        if c == 27 { escape = 1; continue }
+        if c == 10 || c == 13 {
+            if !line.trim().is_empty() { lines.push(line.trim_end()) }
+            line.clear()
+            continue
+        }
+        if c == 9 { line.push("    ") } else if c >= 32 && c != 127 { line.push_scalar(c) }
+    }
+    if !line.trim().is_empty() { lines.push(line.trim_end()) }
+    lines
+}
+
+priv fn last_line(path: str) -> str needs { std.sys.Fs } {
+    let lines = tail(path, 600)
+    if lines.is_empty() { "" } else { lines[lines.len() - 1].trim().clone() }
+}
+
+/// Runs `line` as the only step of a board, the way `tick` does, and says how it ended.
+priv fn trial(line: str, dir: str, limit: u64) -> State needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, Console } fails { std.sys.IoError } {
+    let plan = Plan { steps: [Step { name: "it", run: line.clone(), group: 0 }], env: [] }
+    let interrupts = std.sys.Signals.open([.Int])?
+    defer std.sys.Signals.close(move interrupts) ?? ()
+    let board = Board { tasks: [] }
+    board.add("it", 0, 0, dir)
+    let view = View { live: false, pet: Pet.new(0) }
+    board.run(0, plan.commands(dir), limit, interrupts, mut view)?
+    board.tasks[0].state
+}
+
+test "a step ends with everything it started, stuck or not" {
+    provide { std.sys.Host, Console } {
+        let dir = std.r#test.TempDir.with_prefix("tick-")?
+        defer dir.close()?
+        // Each leaves a program behind that would write its mark 3 s later.
+        let late = "start /b cmd /c \"ping -n 4 127.0.0.1 > nul & echo alive > mark\""
+        assert trial("$late & ping -n 30 127.0.0.1", dir.path(), SECOND)? is .Stuck
+        assert trial("$late & exit 0", dir.path(), 60 * SECOND)? is .Passed
+        std.sys.Clock.sleep(std.time.millis(4500))
+        assert !std.sys.Fs.exists(dir.join("mark")?)?
+    }
+}
+
+test "only a clean exit passes" {
+    provide { std.sys.Host, Console } {
+        let dir = std.r#test.TempDir.with_prefix("tick-")?
+        defer dir.close()?
+        assert trial("exit 0", dir.path(), 60 * SECOND)? is .Passed
+        assert trial("exit 1", dir.path(), 60 * SECOND)? is .Failed
+        // Windows exit codes are 32 bits wide: 256 must not be cut down to 0.
+        assert trial("exit 256", dir.path(), 60 * SECOND)? is .Failed
+        assert trial("no-such-program", dir.path(), 60 * SECOND)? is .Failed
+    }
+}

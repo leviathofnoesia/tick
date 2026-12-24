@@ -1,0 +1,239 @@
+/// `tick`: check what you are about to push in a clean copy, push it if it passes, and mark it green.
+namespace tick
+
+const USAGE: str = """
+tick        check the last commit, push it if it passes, mark it green on GitHub
+tick try    check your files as they are now, without a commit or a push
+tick log    show the last checks
+tick init   write down what tick checks here, so you can change it
+tick clean  forget this repo: its copy, its logs and its past checks
+
+"""
+
+/// Why `tick` went no further, in words for the person at the terminal.
+pub struct Stop { why: str }
+
+/// What GitHub allows in the text beside a green tick.
+const STATUS_ROOM: u64 = 140
+
+bundle Machine = { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, Console }
+
+/// Checks the last commit or, for a `trial`, the files as they are. Returns the exit code.
+fn check(trial: bool) -> u8 needs { Machine } fails { Stop, std.sys.IoError } {
+    let repo = Repo.here()?
+    let branch = if trial { "" } else { git(repo.root, ["branch", "--show-current"])? }
+    if !trial && branch.is_empty() { fail Stop { why: "Check out a branch first" } }
+
+    std.sys.Fs.make_dir_all(repo.home)?
+    let lock = std.sys.Fs.open(std.path.join(repo.home, "lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => {
+            print("tick: another check of ${repo.name} is running, waiting for it\n")?
+            std.sys.Fs.lock(lock, .Exclusive)?
+        }
+        e => fail e,
+    }
+    let interrupts = std.sys.Signals.open([.Int])?
+    defer std.sys.Signals.close(move interrupts) ?? ()
+
+    let view = View.open()
+    let board = Board { tasks: [] }
+    let done = false
+    defer { if !done { view.release() ?? () } }
+    let sha = if trial { "" } else { git(repo.root, ["rev-parse", "HEAD"]) ?? fail Stop { why: "There is no commit to check yet" } }
+    view.head = if trial { repo.name.clone() } else { "${repo.name}  $branch ${sha[0..7]}" }
+    view.title = if trial { "your files as they are now" } else { git(repo.root, ["log", "-1", "--format=%s", sha.clone()])? }
+    view.say(board, if trial { "Checking the files as they are now" } else { "Checking ${sha[0..7]} on $branch" })?
+    if !trial { repo.can_push(branch, sha)? }
+
+    repo.open_copy()?
+    if trial { sha = repo.snapshot()? }
+    let left_out = !trial && !git(repo.root, ["status", "--porcelain"])?.is_empty()
+    let from = if trial { repo.work_dir() } else { repo.root.clone() }
+    let tree = git(from, ["rev-parse", "$sha^{tree}"])?
+    let diary = Diary.open(repo.diary())
+    let logs = std.path.join(repo.home, "logs")
+
+    let summary = ""
+    if diary.pass_of(tree) is .Some(i) {
+        let e = diary.entries[i]
+        let when = ago(std.sys.Clock.wall().ns / 1000000000 - e.when)
+        summary = "Passed in ${span(e.ms)}"
+        if trial { done = true; view.close(board, true, "These exact files already passed, $when")?; return 0 }
+        view.say(board, "These exact files already passed, $when")?
+    } else {
+        repo.fill_copy(sha)?
+        std.sys.Fs.remove_tree(logs)?
+        std.sys.Fs.make_dir_all(logs)?
+        let (plan, guessed) = read_plan(repo.work_dir())?
+        for s in plan.steps { board.add(s.name, s.group, diary.usual(s.name), logs) }
+        view.say(board, if guessed { "No $FILE file here, so these steps are a guess. `tick init` saves them" } else if left_out { "Your uncommitted changes are left out" } else { "" })?
+        let commands = plan.commands(repo.work_dir())
+        let began = std.sys.Clock.now()
+        let outcome = board.run(0, commands, STEP_LIMIT, interrupts, mut view)?
+        let ms = (std.sys.Clock.now() - began) / 1000000
+        if outcome is .Interrupted { done = true; view.close(board, false, if trial { "Stopped" } else { "Stopped. Nothing was pushed" })?; return 130 }
+        let passed = outcome is .Passed
+        let steps: Vec<Took> = []
+        for t in board.tasks { if t.state is .Passed { steps.push(Took { name: t.name.clone(), ms: t.ms }) } }
+        diary.add(Entry { when: std.sys.Clock.wall().ns / 1000000000, sha: sha.clone(), tree, title: if trial { "" } else { view.title.clone() }, passed, ms, steps })?
+        if !passed {
+            done = true
+            view.close(board, false, if trial { "${board.failures()} failed" } else { "${board.failures()} failed. Nothing was pushed" })?
+            board.explain()?
+            return 1
+        }
+        summary = board.summary(ms)
+        if trial { done = true; view.close(board, true, "All good. Passed in ${span(ms)}")?; return 0 }
+    }
+
+    let first = board.tasks.len()
+    std.sys.Fs.make_dir_all(logs)?
+    board.add("push", 1000, diary.usual("push"), logs)
+    let commands: Vec<std.sys.Command> = [command("git", ["-C", repo.root, "push", "--quiet", "origin", "$sha:refs/heads/$branch"])]
+    if repo.github {
+        board.add("green", 1001, 0, logs)
+        commands.push(command("gh", ["api", "--silent", "repos/${repo.name}/statuses/$sha", "-f", "state=success", "-f", "context=tick", "-f", "description=$summary"]))
+    }
+    let outcome = board.run(first, commands, STEP_LIMIT, interrupts, mut view)?
+    let short = sha[0..7]
+    done = true
+    if outcome is .Passed {
+        view.close(board, true, if repo.github { "Pushed $short to $branch, green on GitHub" } else { "Pushed $short to $branch" })?
+        return 0
+    }
+    let pushed = board.tasks[first].state is .Passed
+    view.close(board, false, if pushed { "Pushed $short to $branch, but could not mark it green" } else if outcome is .Interrupted { "Stopped while pushing. Look at $branch on origin before you try again" } else { "The check passed, but the push failed" })?
+    board.explain()?
+    if outcome is .Interrupted { 130 } else { 1 }
+}
+
+/// The plan in `dir`, and whether it had to be guessed.
+fn read_plan(dir: str) -> (Plan, bool) needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let file = std.path.join(dir, FILE)
+    if std.sys.Fs.exists(file)? {
+        let text = std.sys.Fs.read_text(file) ?? fail Stop { why: "$FILE is not readable text" }
+        return (Plan.parse(text)?, false)
+    }
+    let plan = Plan.guess(dir)?
+    if plan.steps.is_empty() { fail Stop { why: "Nothing here that tick knows how to check. Commit a $FILE file with lines like `tests: make test`" } }
+    (move plan, true)
+}
+
+/// Turns each step into a command that runs in `dir`.
+fn Plan.commands(p: Plan, dir: str) -> Vec<std.sys.Command> needs { std.sys.Env } {
+    let changes: Vec<(str, str)> = [("CI", "1")]
+    for (name, value) in p.env { changes.push((name.clone(), value.clone())) }
+    let env = environment(changes)
+    let shell = std.sys.Env.var("ComSpec") ?? "cmd.exe"
+    let out: Vec<std.sys.Command> = []
+    for s in p.steps {
+        let cmd = std.sys.Command.win_shell(shell, s.run)
+        std.sys.in_dir(mut cmd, dir)
+        cmd.env = .Some(env.clone())
+        out.push(move cmd)
+    }
+    out
+}
+
+/// The names of the steps that failed.
+fn Board.failures(b: Board) -> str {
+    let names: Vec<str> = []
+    for t in b.tasks { if t.state is .Failed || t.state is .Stuck { names.push(t.name.clone()) } }
+    std.text.join(names, " and ")
+}
+
+/// Prints the end of what each failed step said.
+fn Board.explain(b: Board) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for t in b.tasks {
+        if !(t.state is .Failed || t.state is .Stuck) { continue }
+        let lines = tail(t.log, 16000)
+        let from = if lines.len() > 30 { lines.len() - 30 } else { 0 }
+        print("\n--- ${t.name}\n")?
+        for i in from..lines.len() { print("${lines[i]}\n")? }
+        print("--- all of it: ${t.log}\n")?
+    }
+}
+
+/// "Passed in 30 s: types 4.1 s, tests 12 s", cut to what GitHub shows.
+fn Board.summary(b: Board, ms: u64) -> str {
+    let out = "Passed in ${span(ms)}"
+    let glue = ": "
+    for t in b.tasks {
+        let part = "$glue${t.name} ${span(t.ms)}"
+        if out.len() + part.len() > STATUS_ROOM { break }
+        out.push(part)
+        glue = ", "
+    }
+    out
+}
+
+/// The last checks of this repo.
+fn log() needs { Machine } fails { Stop, std.sys.IoError } {
+    let repo = Repo.here()?
+    let all = Diary.open(repo.diary()).entries
+    if all.is_empty() { print("tick: nothing checked here yet\n")?; return }
+    let color = View.open().live
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let total: u64 = 0
+    let passed: u64 = 0
+    for e in all { total += e.ms; if e.passed { passed += 1 } }
+    for i in (if all.len() > 15 { all.len() - 15 } else { 0 })..all.len() {
+        let e = all[i]
+        let mark = if e.passed { "√" } else { "×" }
+        if color { mark = paint(if e.passed { GREEN } else { RED }, mark) }
+        let title = if e.title.is_empty() { "files as they were" } else { e.title.clone() }
+        print("$mark ${pad(ago(now - e.when), 11)} ${e.sha[0..7]}  ${pad(span(e.ms), 9)} $title\n")?
+    }
+    print("\n$passed of ${all.len()} checks passed. ${span(total)} of checking, 0 GitHub Actions minutes\n")?
+}
+
+priv fn pad(text: str, wide: u64) -> str { "$text${" ".repeat(wide - std.num.min(text.len(), wide))}" }
+
+/// Writes the guessed plan where the person can change it.
+fn init() needs { Machine } fails { Stop, std.sys.IoError } {
+    let repo = Repo.here()?
+    let file = std.path.join(repo.root, FILE)
+    if std.sys.Fs.exists(file)? { fail Stop { why: "There already is a $FILE file here" } }
+    let (plan, _) = read_plan(repo.root)?
+    let text = plan.show()
+    std.sys.write_text(file, text)?
+    print("$text\ntick: wrote $FILE. Change it as you like, try it with `tick try`, then commit it\n")?
+}
+
+fn clean() needs { Machine } fails { Stop, std.sys.IoError } {
+    let repo = Repo.here()?
+    if !std.sys.Fs.exists(repo.home)? { print("tick: nothing to forget here\n")?; return }
+    let lock = std.sys.Fs.open(std.path.join(repo.home, "lock"), .ReadWriteCreate)?
+    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch {
+        _ => { std.sys.Fs.close_quiet(move lock); fail Stop { why: "A check of ${repo.name} is running" } }
+    }
+    std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.remove_tree(repo.home)?
+    print("tick: forgot ${repo.name}\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Console } {
+        let args = std.os.args()
+        try {
+            if args.is_empty() { return check(false)? }
+            if args.len() == 1 {
+                match args[0] {
+                    "try" => { return check(true)? }
+                    "log" => { log()?; return 0 }
+                    "init" => { init()?; return 0 }
+                    "clean" => { clean()?; return 0 }
+                    "help" | "--help" | "-h" => { print(USAGE)?; return 0 }
+                    _ => {}
+                }
+            }
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        } catch {
+            Stop { why } => { std.sys.Stdio.eprintln("tick: $why"); 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("tick: ${kind.message()}: $path"); 1 }
+        }
+    }
+}

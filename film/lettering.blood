@@ -205,12 +205,15 @@ pub fn Font.draw(f: Font, mut l: Layer, s: str, x: f64, y: f64, size: f64, color
     let left = if align is .Center { x - f.width(s, size) / 2.0 } else { x }
     let k = size / f.upem
     let ink = faded(color, alpha)
-    for i in 0..s.len() {
-        let c = s.byte(i).to_u64()
+    let i: u64 = 0
+    for letter in s.chars() {
+        let at = left + step * i.to_f64()
+        i += 1
+        let c = letter.to_u64()
         if c == 32 { continue }
         l.path.clear()
         f.outline(f.glyph(c), 0.0, 0.0, mut l.path)
-        let place = svg.Transform { a: k, b: 0.0, c: 0.0, d: -k, e: left + step * i.to_f64(), f: y }
+        let place = svg.Transform { a: k, b: 0.0, c: 0.0, d: -k, e: at, f: y }
         svg.raster_fill_solid(mut l.canvas, l.path, place, .NonZero, ink, mut l.scratch)
     }
 }
@@ -221,13 +224,13 @@ pub fn strip(mut l: Layer, x: f64, y: f64, w: f64, h: f64, color: u32, seed: u64
     l.path.clear()
     let n: u64 = 14
     l.path.move_to(x, y)
-    for i in 1..n { l.path.line_to(x + w * i.to_f64() / n.to_f64(), y + (rand(seed + i) - 0.5) * h * 0.07) }
-    l.path.line_to(x + w, y + rand(seed + 40) * 3.0)
-    l.path.line_to(x + w + (rand(seed + 41) - 0.5) * h * 0.1, y + h * 0.5)
+    for i in 1..n { l.path.line_to(x + w * i.to_f64() / n.to_f64(), y + (bug.rand(seed + i) - 0.5) * h * 0.07) }
+    l.path.line_to(x + w, y + bug.rand(seed + 40) * 3.0)
+    l.path.line_to(x + w + (bug.rand(seed + 41) - 0.5) * h * 0.1, y + h * 0.5)
     l.path.line_to(x + w, y + h)
-    for i in 1..n { l.path.line_to(x + w - w * i.to_f64() / n.to_f64(), y + h + (rand(seed + 60 + i) - 0.5) * h * 0.07) }
+    for i in 1..n { l.path.line_to(x + w - w * i.to_f64() / n.to_f64(), y + h + (bug.rand(seed + 60 + i) - 0.5) * h * 0.07) }
     l.path.line_to(x, y + h)
-    l.path.line_to(x + (rand(seed + 90) - 0.5) * h * 0.1, y + h * 0.5)
+    l.path.line_to(x + (bug.rand(seed + 90) - 0.5) * h * 0.1, y + h * 0.5)
     l.path.close()
     svg.raster_fill_solid(mut l.canvas, l.path, svg.tf_identity(), .NonZero, color, mut l.scratch)
 }
