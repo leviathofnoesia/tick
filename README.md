@@ -8,7 +8,7 @@
 
 </div>
 
-https://github.com/user-attachments/assets/d04fd2e1-2f06-4b68-a1c3-d6848db282b4
+https://github.com/user-attachments/assets/41a5f7c3-d3f4-41fe-b9ad-51b0e455a97b
 
 Built for solo Windows developers and coding agents working on private repos who want fast local push checks without running cold runners for every push. There is no server, no queue and no YAML: one small program, written in [Blood](https://blood-lang.org).
 
