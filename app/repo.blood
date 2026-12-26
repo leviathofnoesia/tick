@@ -7,6 +7,25 @@ const TALK_LIMIT: u64 = 5 * 60 * SECOND
 /// Kept between checks, so the next one starts warm.
 const WARM: [str; 3] = ["node_modules", "target", ".blood"]
 
+/// Git repository-local env vars (from `git rev-parse --local-env-vars`) that must not leak into the clean copy.
+const GIT_LOCAL_ENV: [str; 15] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+]
+
 pub struct Repo {
     root: str,
     /// `owner/name` on GitHub, or just the folder's name.
@@ -40,6 +59,15 @@ pub fn git(dir: str, args: [str]) -> str needs { std.sys.Process } fails { Stop 
     ask_with(cmd)?
 }
 
+/// Runs git in the clean copy with repository-local Git env vars cleared.
+pub fn git_copy(dir: str, args: [str]) -> str needs { std.sys.Process, std.sys.Env } fails { Stop } {
+    let cmd = command("git", ["-C"])
+    std.sys.arg(mut cmd, dir)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(clean_environment([]))
+    ask_with(cmd)?
+}
+
 /// `owner/name` from a GitHub remote, in any of the forms git writes.
 priv fn github_name(url: str) -> Option<str> {
     for start in ["https://github.com/", "git@github.com:", "ssh://git@github.com/"] {
@@ -56,11 +84,16 @@ priv fn last_part(path: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
-@overflow(wrap)
-priv fn number(text: str) -> u64 {
-    let n: u64 = 5381
-    for i in 0..text.len() { n = n * 33 + text.byte(i).to_u64() }
-    n % 100000000
+priv fn path_hash(text: str) -> str {
+    let hex = "0123456789abcdef"
+    let digest = std.crypto.sha256(text)
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..16u64 {
+        let b = digest[i].to_u64()
+        out.push_byte(hex.byte(b >> 4))
+        out.push_byte(hex.byte(b & 15))
+    }
+    out.to_str() ?? ""
 }
 
 pub fn Repo.here() -> Repo needs { std.sys.Process, std.sys.Env } fails { Stop } {
@@ -70,8 +103,9 @@ pub fn Repo.here() -> Repo needs { std.sys.Process, std.sys.Env } fails { Stop }
     let found = github_name(url)
     let github = found is .Some(_)
     let name = found ?? last_part(root)
-    // Two folders can share a name, so a repo that isn't on GitHub gets a number made from its path.
-    let folder = if github { name.replace("/", "-") } else { "$name-${number(root)}" }
+    // Two clones or worktrees of the same repo must not share a lock or warm copy.
+    let label = if github { name.replace("/", "-") } else { name.clone() }
+    let folder = "$label-${path_hash(root)}"
     Repo { root, name, github, home: "${temp.replace("\\", "/")}/tick/$folder" }
 }
 
@@ -79,20 +113,20 @@ pub fn Repo.work_dir(r: Repo) -> str { std.path.join(r.home, "copy") }
 pub fn Repo.diary(r: Repo) -> str { std.path.join(r.home, "checks.jsonl") }
 
 /// Makes the copy ready to receive files. It reads the repo's own objects, so nothing is copied twice.
-pub fn Repo.open_copy(r: Repo) needs { std.sys.Process, std.sys.Fs } fails { Stop, std.sys.IoError } {
+pub fn Repo.open_copy(r: Repo) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Stop, std.sys.IoError } {
     let copy = r.work_dir()
     let objects = git(r.root, ["rev-parse", "--path-format=absolute", "--git-path", "objects"])?
     let link = std.path.join(copy, ".git/objects/info/alternates")
     if std.sys.Fs.exists(link)? {
         std.sys.write_text(link, "$objects\n")?
         // The last commit checked here can be gone by now: amended away, or from another clone.
-        let last = git(copy, ["ls-tree", "HEAD"]) ?? ""
+        let last = git_copy(copy, ["ls-tree", "HEAD"]) ?? ""
         if !last.is_empty() { return }
     }
     std.sys.Fs.remove_tree(std.path.join(copy, ".git"))?
     std.sys.Fs.make_dir_all(copy)?
-    git(copy, ["init", "--quiet"])?
-    git(copy, ["config", "core.longpaths", "true"])?
+    git_copy(copy, ["init", "--quiet"])?
+    git_copy(copy, ["config", "core.longpaths", "true"])?
     std.sys.write_text(link, "$objects\n")?
 }
 
@@ -102,7 +136,11 @@ pub fn Repo.snapshot(r: Repo) -> str needs { std.sys.Process, std.sys.Fs, std.sy
     let index = std.path.join(r.home, "index")
     let theirs = git(r.root, ["rev-parse", "--path-format=absolute", "--git-path", "index"])?
     // Starting from the real index lets git skip the files that didn't change.
-    if std.sys.Fs.exists(theirs)? { std.sys.Fs.copy_file(theirs, index)? }
+    if std.sys.Fs.exists(theirs)? {
+        let _ = std.sys.Fs.copy_file(theirs, index)?
+    } else if std.sys.Fs.exists(index)? {
+        std.sys.Fs.remove_tree(index)?
+    }
     let env = environment([
         ("GIT_INDEX_FILE", index.clone()),
         ("GIT_OBJECT_DIRECTORY", std.path.join(r.work_dir(), ".git/objects")),
@@ -123,38 +161,129 @@ pub fn Repo.snapshot(r: Repo) -> str needs { std.sys.Process, std.sys.Fs, std.sy
 }
 
 /// Puts the files of commit `sha` in the copy and clears away what an earlier check left there.
-pub fn Repo.fill_copy(r: Repo, sha: str) needs { std.sys.Process } fails { Stop } {
+pub fn Repo.fill_copy(r: Repo, sha: str) needs { std.sys.Process, std.sys.Env } fails { Stop } {
     let copy = r.work_dir()
     let clean = command("git", ["-C", copy.clone(), "clean", "-ffdxq"])
+    clean.env = .Some(clean_environment([]))
     // New dependencies get an empty folder. Otherwise an old package could hide one that is missing.
-    let moved = git(copy, ["diff", "--name-only", "HEAD", sha.clone(), "--", "*package.json", "*lock*"]) ?? "all"
+    let moved = git_copy(copy, [
+        "diff", "--name-only", "HEAD", sha.clone(), "--",
+        ":(glob)**/package.json",
+        ":(glob)**/package-lock.json",
+        ":(glob)**/pnpm-lock.yaml",
+        ":(glob)**/yarn.lock",
+        ":(glob)**/bun.lock",
+        ":(glob)**/bun.lockb",
+        ":(glob)**/npm-shrinkwrap.json",
+    ]) ?? "all"
     for name in WARM {
         if name != "node_modules" || moved.is_empty() { std.sys.arg(mut clean, "-e"); std.sys.arg(mut clean, name) }
     }
-    git(copy, ["checkout", "--quiet", "--force", "--detach", sha.clone()])?
+    git_copy(copy, ["checkout", "--quiet", "--force", "--detach", sha.clone()])?
     let _ = ask_with(clean)?
 }
 
-/// Stops when `branch` on origin holds commits this repo doesn't have. Better to hear it before the check.
-pub fn Repo.can_push(r: Repo, branch: str, sha: str) needs { std.sys.Process } fails { Stop } {
-    let line = git(r.root, ["ls-remote", "origin", "refs/heads/$branch"])?
-    if line.len() < 40 { return }
-    let theirs = line[0..40].clone()
+/// Exact object ID of `ref_name` from `git ls-remote` output.
+priv fn remote_oid(output: str, ref_name: str) -> str {
+    for raw in output.lines() {
+        let parts = raw.split("\t")
+        if parts.len() >= 2 && parts[1].trim() == ref_name {
+            return parts[0].trim().clone()
+        }
+    }
+    ""
+}
+
+/// Stops when `branch` on origin holds commits this repo doesn't have, unless `force` matches your last fetch.
+/// Returns the expected remote object ID (or `""` for a new branch) to pass to `--force-with-lease` when forcing.
+pub fn Repo.can_push(r: Repo, branch: str, sha: str, force: bool) -> Option<str> needs { std.sys.Process } fails { Stop } {
+    let target = "refs/heads/$branch"
+    let line = git(r.root, ["ls-remote", "origin", target.clone()])?
+    let theirs = remote_oid(line, target)
+    if force {
+        let seen = git(r.root, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/$branch"]) ?? ""
+        if seen != theirs {
+            if theirs.is_empty() {
+                fail Stop { why: "$branch on origin was deleted since your last fetch. Run `git fetch --prune` before using `tick --force`" }
+            }
+            fail Stop { why: "$branch on origin moved since your last fetch. Run `git fetch` before using `tick --force`" }
+        }
+        return .Some(seen)
+    }
+    if theirs.is_empty() { return .None }
     let ours = try { git(r.root, ["merge-base", "--is-ancestor", theirs, sha.clone()])?; true } catch { Stop { .. } => false }
     if !ours {
-        fail Stop { why: "$branch on origin has commits you don't have. Pull first" }
+        fail Stop { why: "$branch on origin has commits you don't have. Pull first, or use `tick --force` after a rebase" }
     }
+    .None
+}
+
+/// Sets `origin/<branch>` as upstream when `<branch>` has no tracking config yet.
+pub fn Repo.track_upstream(r: Repo, branch: str) needs { std.sys.Process } {
+    let has_remote = !(git(r.root, ["config", "--get", "branch.$branch.remote"]) ?? "").is_empty()
+    let has_merge = !(git(r.root, ["config", "--get", "branch.$branch.merge"]) ?? "").is_empty()
+    if has_remote || has_merge { return }
+    let remote = try { git(r.root, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/$branch"])?; true } catch { Stop { .. } => false }
+    if remote {
+        let _ = git(r.root, ["branch", "--set-upstream-to=origin/$branch", branch.clone()]) ?? ""
+    }
+}
+
+priv fn filter_env(vars: [(str, str)], changes: [(str, str)], drop: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for (name, value) in vars {
+        if name.is_empty() { continue }
+        let skip = false
+        for d in drop { if std.text.eq_ignore_ascii_case(d, name) { skip = true } }
+        for (other, _) in changes { if std.text.eq_ignore_ascii_case(other, name) { skip = true } }
+        // Windows keeps a current folder for each drive in nameless entries.
+        if !skip { out.push("$name=$value") }
+    }
+    for (name, value) in changes { out.push("$name=$value") }
+    out
 }
 
 /// This process's environment with `changes` on top, the way `Command.env` wants it.
 pub fn environment(changes: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
-    let out: Vec<str> = []
-    for (name, value) in std.sys.Env.vars() {
-        let replaced = false
-        for (other, _) in changes { if std.text.eq_ignore_ascii_case(other, name) { replaced = true } }
-        // Windows keeps a current folder for each drive in nameless entries.
-        if !replaced && !name.is_empty() { out.push("$name=$value") }
-    }
-    for (name, value) in changes { out.push("$name=$value") }
-    out
+    filter_env(std.sys.Env.vars(), changes, [])
+}
+
+/// Like `environment`, but strips Git's repository-local variables so commands in the clean copy never touch the real repo.
+pub fn clean_environment(changes: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    filter_env(std.sys.Env.vars(), changes, GIT_LOCAL_ENV)
+}
+
+test "github_name extracts owner/name from GitHub remote URLs" {
+    assert github_name("https://github.com/you/app.git") == .Some("you/app")
+    assert github_name("https://github.com/you/app") == .Some("you/app")
+    assert github_name("git@github.com:you/app.git") == .Some("you/app")
+    assert github_name("ssh://git@github.com/you/app.git") == .Some("you/app")
+    assert github_name("https://gitlab.com/you/app.git") is .None
+}
+
+test "repo folder hashes separate distinct paths including case-sensitive spellings" {
+    let a = path_hash("C:/work/as/tick")
+    let b = path_hash("C:/work/c1/tick")
+    let c = path_hash("C:/work/Build/tick")
+    let d = path_hash("C:/work/build/tick")
+    assert a.len() == 32
+    assert a != b
+    assert c != d
+}
+
+test "filter_env strips Git local vars case-insensitively and applies changes" {
+    let vars: Vec<(str, str)> = [("PATH", "C:/bin"), ("GIT_DIR", "real/.git"), ("git_index_file", "real/index"), ("CI", "0")]
+    let changes: Vec<(str, str)> = [("CI", "1")]
+    let got = filter_env(vars, changes, GIT_LOCAL_ENV)
+    assert got.len() == 2
+    assert got[0] == "PATH=C:/bin"
+    assert got[1] == "CI=1"
+}
+
+test "remote_oid matches exact ref and keeps full object IDs" {
+    let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let out = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/other/refs/heads/main\n$sha256\trefs/heads/main\n"
+    assert remote_oid(out, "refs/heads/main") == sha256
+    assert remote_oid(out, "refs/heads/missing") == ""
+    assert remote_oid("", "refs/heads/main") == ""
 }
