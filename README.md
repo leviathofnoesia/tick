@@ -124,4 +124,4 @@ blood build tick.main -o tick.exe
 
 ## License
 
-[MIT](LICENSE). The film uses [Geist Mono](https://github.com/vercel/geist-font) under the [SIL Open Font License](film/fonts/OFL.txt). `tick` is not affiliated with the Blood project.
+[MIT](LICENSE). The film uses [Geist Mono](https://github.com/vercel/geist-font) under the [SIL Open Font License](film/fonts/OFL.txt).
