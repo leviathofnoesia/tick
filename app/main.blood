@@ -2,11 +2,13 @@
 namespace tick
 
 const USAGE: str = """
-tick        check the last commit, push it if it passes, mark it green on GitHub
-tick try    check your files as they are now, without a commit or a push
+tick        check the last commit in a clean copy, then push (add --force, --fresh, --no-green)
+tick try    check your files as they are now, without committing or pushing (add --fresh)
+tick check  check the last commit in a clean copy, without pushing (add --fresh)
+tick hook   gate `git push` with a pre-push hook (`tick hook off` removes it)
 tick log    show the last checks
 tick init   write down what tick checks here, so you can change it
-tick clean  forget this repo: its copy, its logs and its past checks
+tick clean  forget this checkout: its copy, its logs and its past checks
 
 """
 
@@ -16,13 +18,112 @@ pub struct Stop { why: str }
 /// What GitHub allows in the text beside a green tick.
 const STATUS_ROOM: u64 = 140
 
+priv fn hook_body() -> str { "#!/bin/sh\n# managed by tick\nexec tick check --pre-push\n" }
+priv fn is_tick_hook(text: str) -> bool { text.replace("\r\n", "\n") == hook_body() }
+
 bundle Machine = { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, Console }
 
-/// Checks the last commit or, for a `trial`, the files as they are. Returns the exit code.
-fn check(trial: bool) -> u8 needs { Machine } fails { Stop, std.sys.IoError } {
+@derive(Copy)
+priv enum Action {
+    Push { force: bool, fresh: bool, no_green: bool },
+    Try { fresh: bool },
+    Check { fresh: bool, pre_push: bool },
+    Hook { remove: bool },
+    Log,
+    Init,
+    Clean,
+    Help,
+}
+
+priv enum Target { Push { force: bool, no_green: bool }, Check, Trial, Commit(str) }
+
+priv fn parse_args(args: [str]) -> Option<Action> {
+    if args.is_empty() { return .Some(.Push { force: false, fresh: false, no_green: false }) }
+    if args[0].starts_with("-") {
+        if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") { return .Some(.Help) }
+        let force = false
+        let fresh = false
+        let no_green = false
+        for a in args {
+            match a {
+                "--force" | "-f" => { force = true }
+                "--fresh" => { fresh = true }
+                "--no-green" => { no_green = true }
+                _ => { return .None }
+            }
+        }
+        return .Some(.Push { force, fresh, no_green })
+    }
+    match args[0] {
+        "try" => {
+            let fresh = false
+            for i in 1..args.len() {
+                if args[i] == "--fresh" { fresh = true } else { return .None }
+            }
+            .Some(.Try { fresh })
+        }
+        "check" => {
+            let fresh = false
+            let pre_push = false
+            for i in 1..args.len() {
+                match args[i] {
+                    "--fresh" => { fresh = true }
+                    "--pre-push" => { pre_push = true }
+                    _ => { return .None }
+                }
+            }
+            .Some(.Check { fresh, pre_push })
+        }
+        "hook" => {
+            if args.len() == 1 { return .Some(.Hook { remove: false }) }
+            if args.len() == 2 && args[1] == "off" { return .Some(.Hook { remove: true }) }
+            .None
+        }
+        "log" => if args.len() == 1 { .Some(.Log) } else { .None },
+        "init" => if args.len() == 1 { .Some(.Init) } else { .None },
+        "clean" => if args.len() == 1 { .Some(.Clean) } else { .None },
+        "help" => if args.len() == 1 { .Some(.Help) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn is_zero_sha(sha: str) -> bool {
+    if sha.is_empty() { return false }
+    for i in 0..sha.len() {
+        if sha.byte(i) != '0' { return false }
+    }
+    true
+}
+
+priv fn pre_push_shas(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.lines() {
+        let parts: Vec<str> = []
+        for token in raw.trim().split(" ") {
+            let clean = token.trim()
+            if !clean.is_empty() { parts.push(clean) }
+        }
+        if parts.len() < 2 { continue }
+        let sha = parts[1].clone()
+        if !is_zero_sha(sha) && !out.contains(sha) { out.push(sha) }
+    }
+    out
+}
+
+/// Checks a commit or, for a `Trial`, the files as they are. Returns the exit code.
+fn check_target(target: Target, fresh: bool) -> u8 needs { Machine } fails { Stop, std.sys.IoError } {
+    let is_push = target is .Push { .. }
+    let is_trial = target is .Trial
+    let is_check = target is .Check
+    let is_commit = target is .Commit(_)
+    let push_context = is_push || is_commit
+    let force = match target { .Push { force, .. } => force, _ => false }
+    let no_green = match target { .Push { no_green, .. } => no_green, _ => false }
+    let commit_sha = match target { .Commit(s) => s.clone(), _ => "" }
+
     let repo = Repo.here()?
-    let branch = if trial { "" } else { git(repo.root, ["branch", "--show-current"])? }
-    if !trial && branch.is_empty() { fail Stop { why: "Check out a branch first" } }
+    let branch = if is_push { git(repo.root, ["branch", "--show-current"])? } else if is_check { git(repo.root, ["branch", "--show-current"]) ?? "" } else { "" }
+    if is_push && branch.is_empty() { fail Stop { why: "Check out a branch first" } }
 
     std.sys.Fs.make_dir_all(repo.home)?
     let lock = std.sys.Fs.open(std.path.join(repo.home, "lock"), .ReadWriteCreate)?
@@ -41,26 +142,26 @@ fn check(trial: bool) -> u8 needs { Machine } fails { Stop, std.sys.IoError } {
     let board = Board { tasks: [] }
     let done = false
     defer { if !done { view.release() ?? () } }
-    let sha = if trial { "" } else { git(repo.root, ["rev-parse", "HEAD"]) ?? fail Stop { why: "There is no commit to check yet" } }
-    view.head = if trial { repo.name.clone() } else { "${repo.name}  $branch ${sha[0..7]}" }
-    view.title = if trial { "your files as they are now" } else { git(repo.root, ["log", "-1", "--format=%s", sha.clone()])? }
-    view.say(board, if trial { "Checking the files as they are now" } else { "Checking ${sha[0..7]} on $branch" })?
-    if !trial { repo.can_push(branch, sha)? }
+    let sha = if is_trial { "" } else if is_commit { commit_sha } else { git(repo.root, ["rev-parse", "HEAD"]) ?? fail Stop { why: "There is no commit to check yet" } }
+    view.head = if is_trial { repo.name.clone() } else if !branch.is_empty() { "${repo.name}  $branch ${sha[0..7]}" } else { "${repo.name}  ${sha[0..7]}" }
+    view.title = if is_trial { "your files as they are now" } else { git(repo.root, ["log", "-1", "--format=%s", sha.clone()])? }
+    view.say(board, if is_trial { "Checking the files as they are now" } else if is_push { "Checking ${sha[0..7]} on $branch" } else { "Checking ${sha[0..7]}" })?
+    let lease: Option<str> = if is_push { repo.can_push(branch, sha, force)? } else { .None }
 
     repo.open_copy()?
-    if trial { sha = repo.snapshot()? }
-    let left_out = !trial && !git(repo.root, ["status", "--porcelain"])?.is_empty()
-    let from = if trial { repo.work_dir() } else { repo.root.clone() }
-    let tree = git(from, ["rev-parse", "$sha^{tree}"])?
+    if is_trial { sha = repo.snapshot()? }
+    let left_out = (is_push || is_check) && !git(repo.root, ["status", "--porcelain"])?.is_empty()
+    let tree = if is_trial { git_copy(repo.work_dir(), ["rev-parse", "$sha^{tree}"])? } else { git(repo.root, ["rev-parse", "$sha^{tree}"])? }
     let diary = Diary.open(repo.diary())
+    if fresh { diary.forget_tree(tree)? }
     let logs = std.path.join(repo.home, "logs")
 
     let summary = ""
-    if diary.pass_of(tree) is .Some(i) {
+    if !fresh && diary.pass_of(tree) is .Some(i) {
         let e = diary.entries[i]
         let when = ago(std.sys.Clock.wall().ns / 1000000000 - e.when)
-        summary = "Passed in ${span(e.ms)}"
-        if trial { done = true; view.close(board, true, "These exact files already passed, $when")?; return 0 }
+        summary = format_summary(e.ms, e.steps, STATUS_ROOM)
+        if !is_push { done = true; view.close(board, true, "These exact files already passed, $when")?; return 0 }
         view.say(board, "These exact files already passed, $when")?
     } else {
         repo.fill_copy(sha)?
@@ -73,40 +174,95 @@ fn check(trial: bool) -> u8 needs { Machine } fails { Stop, std.sys.IoError } {
         let began = std.sys.Clock.now()
         let outcome = board.run(0, commands, STEP_LIMIT, interrupts, mut view)?
         let ms = (std.sys.Clock.now() - began) / 1000000
-        if outcome is .Interrupted { done = true; view.close(board, false, if trial { "Stopped" } else { "Stopped. Nothing was pushed" })?; return 130 }
+        if outcome is .Interrupted { done = true; view.close(board, false, if push_context { "Stopped. Nothing was pushed" } else { "Stopped" })?; return 130 }
         let passed = outcome is .Passed
         let steps: Vec<Took> = []
         for t in board.tasks { if t.state is .Passed { steps.push(Took { name: t.name.clone(), ms: t.ms }) } }
-        diary.add(Entry { when: std.sys.Clock.wall().ns / 1000000000, sha: sha.clone(), tree, title: if trial { "" } else { view.title.clone() }, passed, ms, steps })?
+        summary = format_summary(ms, steps, STATUS_ROOM)
+        diary.add(Entry { when: std.sys.Clock.wall().ns / 1000000000, sha: sha.clone(), tree, title: if is_trial { "" } else { view.title.clone() }, passed, ms, steps })?
         if !passed {
             done = true
-            view.close(board, false, if trial { "${board.failures()} failed" } else { "${board.failures()} failed. Nothing was pushed" })?
+            view.close(board, false, if push_context { "${board.failures()} failed. Nothing was pushed" } else { "${board.failures()} failed" })?
             board.explain()?
             return 1
         }
-        summary = board.summary(ms)
-        if trial { done = true; view.close(board, true, "All good. Passed in ${span(ms)}")?; return 0 }
+        if !is_push { done = true; view.close(board, true, "All good. Passed in ${span(ms)}")?; return 0 }
     }
 
     let first = board.tasks.len()
     std.sys.Fs.make_dir_all(logs)?
     board.add("push", 1000, diary.usual("push"), logs)
-    let commands: Vec<std.sys.Command> = [command("git", ["-C", repo.root, "push", "--quiet", "origin", "$sha:refs/heads/$branch"])]
-    if repo.github {
+    let push = command("git", ["-C", repo.root.clone(), "push", "--quiet"])
+    if lease is .Some(expected) { std.sys.arg(mut push, "--force-with-lease=refs/heads/$branch:$expected") }
+    std.sys.arg(mut push, "origin")
+    std.sys.arg(mut push, "$sha:refs/heads/$branch")
+    push.env = .Some(environment([("TICK_PUSHING", "1")]))
+    let commands: Vec<std.sys.Command> = [move push]
+    let mark_green = !no_green && repo.github && std.sys.which("gh", .BinaryOnly) is .Some(_)
+    if mark_green {
         board.add("green", 1001, 0, logs)
         commands.push(command("gh", ["api", "--silent", "repos/${repo.name}/statuses/$sha", "-f", "state=success", "-f", "context=tick", "-f", "description=$summary"]))
     }
     let outcome = board.run(first, commands, STEP_LIMIT, interrupts, mut view)?
     let short = sha[0..7]
+    let pushed = board.tasks[first].state is .Passed
+    if pushed { repo.track_upstream(branch) }
     done = true
     if outcome is .Passed {
-        view.close(board, true, if repo.github { "Pushed $short to $branch, green on GitHub" } else { "Pushed $short to $branch" })?
+        view.close(board, true, if mark_green { "Pushed $short to $branch, green on GitHub" } else { "Pushed $short to $branch" })?
         return 0
     }
-    let pushed = board.tasks[first].state is .Passed
     view.close(board, false, if pushed { "Pushed $short to $branch, but could not mark it green" } else if outcome is .Interrupted { "Stopped while pushing. Look at $branch on origin before you try again" } else { "The check passed, but the push failed" })?
     board.explain()?
     if outcome is .Interrupted { 130 } else { 1 }
+}
+
+fn check_pre_push(fresh: bool) -> u8 needs { Machine } fails { Stop, std.sys.IoError } {
+    if std.sys.Env.var("TICK_PUSHING") == .Some("1") { return 0 }
+    let raw = std.sys.Stdio.read_all_bytes(1024 * 1024)?
+    let listed = pre_push_shas(std.text.from_utf8_lossy(raw))
+    if listed.is_empty() { return 0 }
+    let repo = Repo.here()?
+    let commits: Vec<str> = []
+    for s in listed {
+        let sha = git(repo.root, ["rev-parse", "--verify", "--quiet", "$s^{commit}"]) ?? ""
+        if !sha.is_empty() && !commits.contains(sha) { commits.push(sha) }
+    }
+    for sha in commits {
+        let code = check_target(.Commit(sha.clone()), fresh)?
+        if code != 0 { return code }
+    }
+    0
+}
+
+fn hook(remove: bool) needs { Machine } fails { Stop, std.sys.IoError } {
+    let repo = Repo.here()?
+    let custom: Option<str> = try { .Some(git(repo.root, ["config", "--get", "core.hooksPath"])?) } catch { Stop { .. } => .None }
+    if custom is .Some(dir) {
+        let shown = if dir.is_empty() { "empty" } else { dir.clone() }
+        fail Stop { why: "This repo sets core.hooksPath ($shown). Add `tick check --pre-push` to its pre-push hook yourself" }
+    }
+    let path = git(repo.root, ["rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push"])?
+    if remove {
+        if !std.sys.Fs.exists(path)? { print("tick: no pre-push hook is installed\n")?; return }
+        let text = std.sys.Fs.read_text(path) ?? ""
+        if !is_tick_hook(text) {
+            fail Stop { why: "$path was not installed by tick, or was edited, leaving it alone" }
+        }
+        std.sys.Fs.remove_tree(path)?
+        print("tick: removed pre-push hook at $path\n")?
+        return
+    }
+    if std.sys.Fs.exists(path)? {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        if !is_tick_hook(text) {
+            fail Stop { why: "A pre-push hook already exists at $path. Add `tick check --pre-push` to it yourself" }
+        }
+    }
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.write_text(path, hook_body())?
+    print("tick: installed pre-push hook at $path. `git push` now checks commits in a clean copy. Use `git push --no-verify` to skip, or `tick hook off` to remove\n")?
 }
 
 /// The plan in `dir`, and whether it had to be guessed.
@@ -125,7 +281,7 @@ fn read_plan(dir: str) -> (Plan, bool) needs { std.sys.Fs } fails { Stop, std.sy
 fn Plan.commands(p: Plan, dir: str) -> Vec<std.sys.Command> needs { std.sys.Env } {
     let changes: Vec<(str, str)> = [("CI", "1")]
     for (name, value) in p.env { changes.push((name.clone(), value.clone())) }
-    let env = environment(changes)
+    let env = clean_environment(changes)
     let shell = std.sys.Env.var("ComSpec") ?? "cmd.exe"
     let out: Vec<std.sys.Command> = []
     for s in p.steps {
@@ -156,19 +312,6 @@ fn Board.explain(b: Board) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.I
     }
 }
 
-/// "Passed in 30 s: types 4.1 s, tests 12 s", cut to what GitHub shows.
-fn Board.summary(b: Board, ms: u64) -> str {
-    let out = "Passed in ${span(ms)}"
-    let glue = ": "
-    for t in b.tasks {
-        let part = "$glue${t.name} ${span(t.ms)}"
-        if out.len() + part.len() > STATUS_ROOM { break }
-        out.push(part)
-        glue = ", "
-    }
-    out
-}
-
 /// The last checks of this repo.
 fn log() needs { Machine } fails { Stop, std.sys.IoError } {
     let repo = Repo.here()?
@@ -186,7 +329,7 @@ fn log() needs { Machine } fails { Stop, std.sys.IoError } {
         let title = if e.title.is_empty() { "files as they were" } else { e.title.clone() }
         print("$mark ${pad(ago(now - e.when), 11)} ${e.sha[0..7]}  ${pad(span(e.ms), 9)} $title\n")?
     }
-    print("\n$passed of ${all.len()} checks passed. ${span(total)} of checking, 0 GitHub Actions minutes\n")?
+    print("\n$passed of ${all.len()} checks passed, ${span(total)} of checking\n")?
 }
 
 priv fn pad(text: str, wide: u64) -> str { "$text${" ".repeat(wide - std.num.min(text.len(), wide))}" }
@@ -218,22 +361,66 @@ pub fn main() -> u8 {
     provide { std.sys.Host, Console } {
         let args = std.os.args()
         try {
-            if args.is_empty() { return check(false)? }
-            if args.len() == 1 {
-                match args[0] {
-                    "try" => { return check(true)? }
-                    "log" => { log()?; return 0 }
-                    "init" => { init()?; return 0 }
-                    "clean" => { clean()?; return 0 }
-                    "help" | "--help" | "-h" => { print(USAGE)?; return 0 }
-                    _ => {}
+            match parse_args(args) {
+                .Some(.Push { force, fresh, no_green }) => { return check_target(.Push { force, no_green }, fresh)? }
+                .Some(.Try { fresh }) => { return check_target(.Trial, fresh)? }
+                .Some(.Check { fresh, pre_push: true }) => { return check_pre_push(fresh)? }
+                .Some(.Check { fresh, pre_push: false }) => { return check_target(.Check, fresh)? }
+                .Some(.Hook { remove }) => { hook(remove)?; return 0 }
+                .Some(.Log) => { log()?; return 0 }
+                .Some(.Init) => { init()?; return 0 }
+                .Some(.Clean) => { clean()?; return 0 }
+                .Some(.Help) => { print(USAGE)?; return 0 }
+                .None => {
+                    std.sys.Stdio.eprintln(USAGE)
+                    2
                 }
             }
-            std.sys.Stdio.eprintln(USAGE)
-            2
         } catch {
             Stop { why } => { std.sys.Stdio.eprintln("tick: $why"); 1 }
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("tick: ${kind.message()}: $path"); 1 }
         }
     }
+}
+
+test "parse_args accepts supported commands and rejects invalid combinations" {
+    assert parse_args([]) is .Some(.Push { force: false, fresh: false, no_green: false })
+    assert parse_args(["-f"]) is .Some(.Push { force: true, fresh: false, no_green: false })
+    assert parse_args(["--force", "--fresh", "--no-green"]) is .Some(.Push { force: true, fresh: true, no_green: true })
+    assert parse_args(["try"]) is .Some(.Try { fresh: false })
+    assert parse_args(["try", "--fresh"]) is .Some(.Try { fresh: true })
+    assert parse_args(["check", "--fresh", "--pre-push"]) is .Some(.Check { fresh: true, pre_push: true })
+    assert parse_args(["hook"]) is .Some(.Hook { remove: false })
+    assert parse_args(["hook", "off"]) is .Some(.Hook { remove: true })
+    assert parse_args(["log"]) is .Some(.Log)
+    assert parse_args(["init"]) is .Some(.Init)
+    assert parse_args(["clean"]) is .Some(.Clean)
+    assert parse_args(["--help"]) is .Some(.Help)
+    assert parse_args(["-h"]) is .Some(.Help)
+    assert parse_args(["help"]) is .Some(.Help)
+    assert parse_args(["--nope"]) is .None
+    assert parse_args(["try", "--force"]) is .None
+    assert parse_args(["hook", "bad"]) is .None
+    assert parse_args(["log", "extra"]) is .None
+}
+
+test "pre_push_shas skips deletes and deduplicates local commit SHAs" {
+    let input: Vec<str> = [
+        "refs/heads/main 1111111111111111111111111111111111111111 refs/heads/main 2222222222222222222222222222222222222222",
+        "refs/heads/old 0000000000000000000000000000000000000000 refs/heads/old 3333333333333333333333333333333333333333",
+        "",
+        "refs/heads/dup 1111111111111111111111111111111111111111 refs/heads/dup 0000000000000000000000000000000000000000",
+        "refs/heads/feat 4444444444444444444444444444444444444444 refs/heads/feat 0000000000000000000000000000000000000000",
+    ]
+    let got = pre_push_shas(std.text.join(input, "\n"))
+    assert got.len() == 2
+    assert got[0] == "1111111111111111111111111111111111111111"
+    assert got[1] == "4444444444444444444444444444444444444444"
+}
+
+test "is_tick_hook only matches the exact generated hook" {
+    assert is_tick_hook(hook_body())
+    assert is_tick_hook("#!/bin/sh\r\n# managed by tick\r\nexec tick check --pre-push\r\n")
+    assert !is_tick_hook("${hook_body()}echo extra\n")
+    assert !is_tick_hook("#!/bin/sh\necho custom\n")
 }
